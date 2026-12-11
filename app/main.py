@@ -1,7 +1,7 @@
 """ASGI entrypoint. One image, two roles (APP_ROLE):
 
 * web: the Spanish UI and its REST API, deployed behind IAP.
-* mcp: only the MCP endpoint at /mcp (plus /health), public but token-protected.
+* mcp: the MCP endpoint at /mcp and its OAuth endpoints (plus /health), public but token-protected.
 """
 
 import json
@@ -13,9 +13,10 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from fastapi.staticfiles import StaticFiles
 
 from .api import router
+from .consent import router as consent_router
 from .config import settings
 from .db import DBError, db
-from .mcp_server import mcp, protected_mcp_app
+from .mcp_server import mcp, mcp_app
 from .service import ServiceError
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
@@ -30,6 +31,7 @@ async def lifespan(_: FastAPI):
 
 web = FastAPI(title="DivideWise", lifespan=lifespan, docs_url="/api/docs", openapi_url="/api/openapi.json")
 web.include_router(router)
+web.include_router(consent_router)
 
 
 @web.exception_handler(ServiceError)
@@ -62,14 +64,13 @@ web.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 async def app(scope, receive, send):
-    """Route /mcp to the MCP transport (mcp role), everything else (and lifespan) to FastAPI."""
+    """mcp role: everything but /health goes to the MCP app (MCP + OAuth routes, 404 otherwise).
+    web role: FastAPI. Lifespan always goes to FastAPI, which runs the MCP session manager."""
     if scope["type"] == "http":
         path = scope["path"].rstrip("/") or "/"
         if settings.app_role == "mcp":
-            if path == "/mcp":
-                return await protected_mcp_app(dict(scope, path="/mcp"), receive, send)
             if path != "/health":
-                return await JSONResponse({"detail": "Not found"}, status_code=404)(scope, receive, send)
+                return await mcp_app(dict(scope, path=path), receive, send)
         elif path == "/mcp":
             return await JSONResponse({"detail": "MCP is served by the dividewise-mcp service"}, status_code=404)(
                 scope, receive, send

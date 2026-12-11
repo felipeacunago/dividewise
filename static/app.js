@@ -506,7 +506,7 @@ function drawMembers(root) {
 
 async function renderSettings() {
   view.innerHTML = `<p class="muted center">Cargando…</p>`;
-  const tokens = await api("/tokens");
+  const [tokens, connections] = await Promise.all([api("/tokens"), api("/connections")]);
   const mcpUrl = cfg.mcpUrl || "(no configurada)";
   view.innerHTML = `
     <div class="card"><h2>Tu perfil</h2>
@@ -514,7 +514,22 @@ async function renderSettings() {
       <form id="profile" class="inline-input"><input id="dname" value="${esc(me.display_name)}" required><button class="secondary" type="submit">Guardar</button></form>
     </div>
     <div class="card"><h2>Conectar con Claude (MCP)</h2>
-      <p>DivideWise tiene un servidor MCP para que Claude pueda agregar gastos y revisar saldos por ti. Crea un token y úsalo para conectar.</p>
+      <p>DivideWise tiene un servidor MCP para que Claude pueda agregar gastos y revisar saldos por ti.
+        Al conectarlo, Claude abrirá una pantalla de autorización aquí y la conexión se renovará sola.</p>
+      <h3>URL del servidor MCP</h3><pre>${esc(mcpUrl)}</pre>
+      <p class="small"><b>Claude (web y escritorio):</b> Configuración → Conectores → Agregar conector personalizado, y pega la URL.</p>
+      <p class="small"><b>Claude Code (terminal):</b></p>
+      <pre>claude mcp add --transport http dividewise ${esc(mcpUrl)}</pre>
+      <p class="small muted">Luego, dentro de Claude Code, usa <code>/mcp</code> para autorizar.</p>
+      <h3 class="mt">Aplicaciones conectadas</h3>
+      ${connections.length ? `<ul class="list">${connections.map((c) => `
+        <li class="row"><span class="grow"><b>${esc(c.client_name)}</b><br>
+          <span class="small muted">última renovación ${fmtDate(c.last_refreshed_at)} · expira el ${fmtDate(c.expires_at)} si no se usa</span></span>
+          <button class="danger small" data-disconnect="${esc(c.client_id)}">Desconectar</button></li>`).join("")}</ul>`
+      : `<p class="muted small">Ninguna aplicación conectada.</p>`}
+    </div>
+    <div class="card"><h2>Tokens de API (avanzado)</h2>
+      <p class="small muted">Para clientes MCP que no soportan autorización OAuth: crea un token y envíalo en el encabezado <code>Authorization: Bearer …</code>.</p>
       <form id="new-token">
         <div class="inline-input">
           <input id="tname" placeholder="Nombre del token (ej: Claude Code)" value="Claude" aria-label="Nombre del token">
@@ -539,8 +554,12 @@ async function renderSettings() {
           <button class="danger small" data-revoke="${t.id}">${expired ? "Eliminar" : "Revocar"}</button></li>`;
       }).join("")}</ul>`
       : `<p class="muted small">No tienes tokens.</p>`}
-      <h3 class="mt">URL del servidor MCP</h3><pre>${esc(mcpUrl)}</pre>
     </div>`;
+  view.querySelectorAll("[data-disconnect]").forEach((b) => (b.onclick = async () => {
+    if (!(await confirmDialog("¿Desconectar esta aplicación? Tendrá que pedir autorización de nuevo.", "Desconectar"))) return;
+    try { await api(`/connections/${encodeURIComponent(b.dataset.disconnect)}`, { method: "DELETE" }); toast("Aplicación desconectada."); renderSettings(); }
+    catch (e) { toast(e.message, true); }
+  }));
   view.querySelector("#profile").onsubmit = async (ev) => {
     ev.preventDefault();
     await withBusy(ev.submitter, async () => {
@@ -558,7 +577,7 @@ async function renderSettings() {
       out.innerHTML = `
         <div class="card mt" style="border-color:var(--brand)">
           <p><b>Copia tu token ahora</b>, no se volverá a mostrar:</p><pre>${esc(t.token)}</pre>
-          <p class="small">Claude Code (terminal):</p>
+          <p class="small">Claude Code con token fijo (en vez de OAuth):</p>
           <pre>claude mcp add --transport http dividewise ${esc(mcpUrl)} --header "Authorization: Bearer ${esc(t.token)}"</pre>
           <p class="small">Otros clientes MCP: usa la URL de arriba y envía el token en el encabezado <code>Authorization: Bearer …</code>.</p>
           ${t.expires_at ? `<p class="small muted">Vence el ${fmtDate(t.expires_at)}.</p>` : ""}

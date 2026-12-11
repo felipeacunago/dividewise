@@ -85,6 +85,45 @@ create table if not exists public.api_tokens (
 alter table public.api_tokens add column if not exists expires_at timestamptz;
 create index if not exists api_tokens_user_idx on public.api_tokens (user_id);
 
+-- OAuth 2.1 for MCP clients (e.g. Claude connectors): dynamic client registration,
+-- consent on the IAP-protected web app, short-lived access tokens and rotating refresh tokens.
+-- Codes and tokens are stored as SHA-256 hashes.
+create table if not exists public.oauth_clients (
+  client_id text primary key,
+  info jsonb not null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.oauth_requests (
+  id text primary key,
+  client_id text not null references public.oauth_clients (client_id) on delete cascade,
+  params jsonb not null,
+  csrf text,
+  user_id uuid references public.users (id) on delete cascade,
+  expires_at timestamptz not null,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.oauth_codes (
+  code_hash text primary key,
+  client_id text not null references public.oauth_clients (client_id) on delete cascade,
+  user_id uuid not null references public.users (id) on delete cascade,
+  params jsonb not null,
+  expires_at timestamptz not null
+);
+
+create table if not exists public.oauth_tokens (
+  token_hash text primary key,
+  kind text not null check (kind in ('access', 'refresh')),
+  client_id text not null references public.oauth_clients (client_id) on delete cascade,
+  user_id uuid not null references public.users (id) on delete cascade,
+  scopes text[] not null default '{}',
+  resource text,
+  expires_at timestamptz not null,
+  created_at timestamptz not null default now()
+);
+create index if not exists oauth_tokens_user_idx on public.oauth_tokens (user_id, client_id);
+
 alter table public.users enable row level security;
 alter table public.groups enable row level security;
 alter table public.group_members enable row level security;
@@ -92,6 +131,10 @@ alter table public.expenses enable row level security;
 alter table public.expense_splits enable row level security;
 alter table public.settlements enable row level security;
 alter table public.api_tokens enable row level security;
+alter table public.oauth_clients enable row level security;
+alter table public.oauth_requests enable row level security;
+alter table public.oauth_codes enable row level security;
+alter table public.oauth_tokens enable row level security;
 
 -- Create or replace an expense together with its splits in one transaction.
 -- p_splits: [{"member_id": "...", "amount": 123.45}, ...]

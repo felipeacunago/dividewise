@@ -7,15 +7,16 @@ It also exposes an **MCP server** so an assistant like Claude can add expenses a
 - **Identity:** Google accounts through IAP. The web service verifies IAP's signed
   `x-goog-iap-jwt-assertion` header; users are keyed by email in the `users` table (no app login)
 - **Frontend:** plain HTML/CSS/JS in `static/` (no build step)
-- **MCP:** streamable HTTP at `/mcp` on a separate public service, authenticated with personal API tokens
-  (`dw_...`) created in *Ajustes*
+- **MCP:** streamable HTTP at `/mcp` on a separate public service. Clients sign in with OAuth 2.1
+  (dynamic client registration, consent screen on the IAP-protected web app, rotating refresh tokens);
+  static API tokens (`dw_...`) from *Ajustes* also work
 - **Deploy:** Cloud Build trigger `dividewise-deploy` → on every push to `main`, one image is deployed to two
   Cloud Run services in us-central1:
 
 | Service | `APP_ROLE` | Access | Serves |
 | --- | --- | --- | --- |
 | `dividewise` | `web` | IAP (Google sign-in) | UI + `/api` |
-| `dividewise-mcp` | `mcp` | public, `dw_` token required | `/mcp`, `/health` |
+| `dividewise-mcp` | `mcp` | public, OAuth or `dw_` token required | `/mcp`, OAuth endpoints, `/health` |
 
 ## One-time setup
 
@@ -39,7 +40,8 @@ Secrets come from Secret Manager, wired in by the deploy steps of `cloudbuild.ya
 | `SUPABASE_SECRET_KEY` | secret `dividewise-supabase-secret-key` |
 | `APP_ROLE` | `web` or `mcp`, set per service |
 | `IAP_AUDIENCE` | web only: `/projects/<number>/locations/us-central1/services/dividewise` |
-| `MCP_PUBLIC_URL` | web only: URL of `dividewise-mcp`, shown in *Ajustes* |
+| `MCP_PUBLIC_URL` | URL of `dividewise-mcp`: OAuth issuer, shown in *Ajustes* |
+| `WEB_PUBLIC_URL` | URL of `dividewise`: where the OAuth consent page lives |
 | `DEV_USER_EMAIL` | local development only: act as this user without IAP. Never set in Cloud Run |
 
 To rotate a value: `printf '%s' NEW_VALUE | gcloud secrets versions add <secret> --data-file=-`, then redeploy.
@@ -61,16 +63,18 @@ APP_ROLE=mcp .venv/bin/uvicorn app.main:app --reload --port 8081   # MCP
 
 ## Connecting Claude (MCP)
 
-In the app, go to **Ajustes → Conectar con Claude**, create a token, then:
+MCP URL: `https://dividewise-mcp-316948282598.us-central1.run.app/mcp`
 
-```bash
-claude mcp add --transport http dividewise https://dividewise-mcp-316948282598.us-central1.run.app/mcp --header "Authorization: Bearer dw_..."
-```
+- **Claude (web/desktop):** Settings → Connectors → Add custom connector → paste the URL.
+- **Claude Code:** `claude mcp add --transport http dividewise <MCP URL>`, then run `/mcp` to authorize.
 
-Tokens are accepted only in the `Authorization` header (never in the URL, which would end up in request logs).
-They expire after 30 days, 90 days (default) or 1 year, or never, as chosen when creating them, and each request
-is checked against the database, so revoking a token takes effect immediately. The database stores only a
-SHA-256 hash of each token.
+Claude registers itself, opens the consent page (on the web app, so IAP identifies you) and receives a
+1-hour access token plus a 30-day refresh token. Each refresh rotates both, so an active connection stays
+signed in; one unused for 30 days expires. Connections are listed and can be disconnected in *Ajustes*.
+Codes and tokens are stored only as SHA-256 hashes (`app/oauth.py`, `app/consent.py`).
+
+Clients without OAuth support can use a static API token from *Ajustes* in the `Authorization` header
+(never in the URL). Static tokens expire after 30 days, 90 days (default), 1 year or never.
 
 Tools: `list_groups`, `get_group`, `create_group`, `add_member`, `add_expense`, `list_expenses`,
 `update_expense`, `delete_expense`, `record_payment`. Groups and people can be named loosely

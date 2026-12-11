@@ -7,6 +7,9 @@ substitutions:
   _MCP_SERVICE: dividewise-mcp
   _AR_REPO: dividewise
   _RUNTIME_SA: dividewise-run@${PROJECT_ID}.iam.gserviceaccount.com
+  # Canonical run.app URLs: the MCP one is the OAuth issuer, the web one hosts the consent page.
+  _WEB_URL: https://${_SERVICE}-${PROJECT_NUMBER}.${LOCATION}.run.app
+  _MCP_URL: https://${_MCP_SERVICE}-${PROJECT_NUMBER}.${LOCATION}.run.app
   _SECRETS: SUPABASE_URL=dividewise-supabase-url:latest,SUPABASE_SECRET_KEY=dividewise-supabase-secret-key:latest
   _IMAGE: ${LOCATION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/app:${COMMIT_SHA}
 
@@ -40,7 +43,7 @@ steps:
 
   # Same image, two services:
   #   dividewise      web UI + REST API, behind IAP (identity = the Google account IAP verified)
-  #   dividewise-mcp  only /mcp, public, protected by DivideWise API tokens
+  #   dividewise-mcp  /mcp + OAuth endpoints, public, protected by OAuth or dw_ API tokens
   # Only the image, env vars and secret references change here; IAP, access
   # policies and scaling stay as configured on each service.
   - id: deploy-mcp
@@ -53,7 +56,7 @@ steps:
       - --image=${_IMAGE}
       - --region=${LOCATION}
       - --service-account=${_RUNTIME_SA}
-      - --set-env-vars=APP_ROLE=mcp
+      - --set-env-vars=APP_ROLE=mcp,MCP_PUBLIC_URL=${_MCP_URL},WEB_PUBLIC_URL=${_WEB_URL}
       - --set-secrets=${_SECRETS}
       - --quiet
 
@@ -64,12 +67,11 @@ steps:
       - -c
       - |
         set -euo pipefail
-        MCP_URL=$(gcloud run services describe ${_MCP_SERVICE} --region ${LOCATION} --format 'value(status.url)')
         gcloud run deploy ${_SERVICE} \
           --image=${_IMAGE} \
           --region=${LOCATION} \
           --service-account=${_RUNTIME_SA} \
-          --set-env-vars=APP_ROLE=web,MCP_PUBLIC_URL=$$MCP_URL,IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${LOCATION}/services/${_SERVICE} \
+          --set-env-vars=APP_ROLE=web,MCP_PUBLIC_URL=${_MCP_URL},WEB_PUBLIC_URL=${_WEB_URL},IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${LOCATION}/services/${_SERVICE} \
           --set-secrets=${_SECRETS} \
           --quiet
 

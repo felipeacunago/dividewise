@@ -1,25 +1,41 @@
-"""MCP server: lets an assistant (e.g. Claude) read groups and add expenses for the token's owner.
+"""MCP server: lets an assistant (e.g. Claude) read groups and add expenses for the signed-in user.
 
-Authentication: send a DivideWise API token as `Authorization: Bearer dw_...`.
-Tokens are only accepted in the header: URLs end up in request logs.
+Authentication (always as `Authorization: Bearer ...`, never in the URL):
+  * OAuth 2.1 access tokens issued after the consent screen (see app/oauth.py), or
+  * static "dw_" API tokens created in Ajustes.
 """
 
+import functools
 from decimal import Decimal
 from typing import Any
 
-import functools
-
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from starlette.responses import JSONResponse
 
-from . import auth, service
+from . import oauth, service
+from .config import settings
 from .db import DBError
 from .service import ServiceError, User, normalize
 
+_mcp_base = settings.mcp_public_url or "http://localhost:8081"
+
 mcp = MCPServer(
     name="DivideWise",
+    auth_server_provider=oauth.provider,
+    auth=AuthSettings(
+        issuer_url=_mcp_base,
+        resource_server_url=f"{_mcp_base}/mcp",
+        service_documentation_url=settings.web_public_url or None,
+        client_registration_options=ClientRegistrationOptions(
+            enabled=True, valid_scopes=[oauth.SCOPE], default_scopes=[oauth.SCOPE]
+        ),
+        revocation_options=RevocationOptions(enabled=True),
+        required_scopes=[oauth.SCOPE],
+        # Static dw_ tokens are not bound to a resource; OAuth tokens are only issued by us for /mcp.
+        validate_token_resource=False,
+    ),
     instructions=(
         "DivideWise is a shared-expenses app (like Splitwise). Use these tools to record expenses "
         "and payments in the user's groups. Groups and people can be referred to by name; matching "
@@ -53,21 +69,17 @@ def tool(fn):
 
 
 
-_STATE_KEY = "dividewise_user"
-
-
 async def _user(ctx: Context) -> User:
-    """The user that require_token authenticated for this HTTP request."""
+    """The owner of the token the SDK's bearer-auth middleware verified for this request."""
     request = ctx.request_context.request
-    user = (getattr(request, "scope", None) or {}).get("state", {}).get(_STATE_KEY)
-    if user is not None:
-        return user
-    # Not expected (require_token always runs first), but never act without a check.
-    headers = getattr(request, "headers", None) or {}
-    try:
-        return await auth.user_from_api_token(auth.bearer(headers.get("authorization")))
-    except auth.AuthError as exc:
-        raise ServiceError(str(exc))
+    authenticated = (getattr(request, "scope", None) or {}).get("user")
+    access_token = getattr(authenticated, "access_token", None)
+    if access_token is None or not access_token.subject:
+        raise ServiceError("Not authenticated")
+    user = await service.user_by_id(access_token.subject)
+    if user is None:
+        raise ServiceError("User not found")
+    return user
 
 
 async def _find_group(user: User, group: str) -> dict[str, Any]:
@@ -411,38 +423,12 @@ async def record_payment(
 
 # ---------------------------------------------------------------- ASGI app
 
+# Includes /mcp (bearer auth required; a 401 tells clients where to sign in) and the OAuth
+# endpoints: /.well-known/oauth-protected-resource/mcp, /.well-known/oauth-authorization-server,
+# /register, /authorize, /token and /revoke.
 mcp_app = mcp.streamable_http_app(
     streamable_http_path="/mcp",
     stateless_http=True,
     json_response=True,
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
 )
-
-
-def require_token(app):
-    """Authenticate every MCP request against the database (no caching, so a revoked or
-    expired token stops working immediately) and hand the user to the tools via scope state."""
-
-    async def wrapped(scope, receive, send):
-        if scope["type"] != "http":
-            return await app(scope, receive, send)
-        headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
-        try:
-            user = await auth.user_from_api_token(auth.bearer(headers.get("authorization")))
-        except DBError as exc:
-            response = JSONResponse({"error": "database_error", "detail": exc.message}, status_code=502)
-            return await response(scope, receive, send)
-        except auth.AuthError as exc:
-            response = JSONResponse(
-                {"error": "unauthorized", "detail": str(exc)},
-                status_code=401,
-                headers={"WWW-Authenticate": 'Bearer realm="dividewise"'},
-            )
-            return await response(scope, receive, send)
-        scope.setdefault("state", {})[_STATE_KEY] = user
-        return await app(scope, receive, send)
-
-    return wrapped
-
-
-protected_mcp_app = require_token(mcp_app)

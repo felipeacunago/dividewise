@@ -185,6 +185,11 @@ async def user_for_email(email: str) -> User:
     return User(id=row["id"], email=email, name=row["display_name"])
 
 
+async def user_by_id(user_id: str) -> User | None:
+    row = await db.select_one("users", {"id": f"eq.{user_id}"})
+    return User(id=row["id"], email=row["email"], name=row["display_name"]) if row else None
+
+
 async def update_profile(user: User, display_name: str) -> dict[str, Any]:
     display_name = (display_name or "").strip()
     if not display_name:

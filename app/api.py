@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from . import auth, service
+from . import auth, oauth, service
 from .service import User
 
 router = APIRouter(prefix="/api")
@@ -157,3 +157,13 @@ async def create_token(body: TokenIn, user: User = Depends(current_user)):
 async def revoke_token(token_id: str, user: User = Depends(current_user)):
     await service.revoke_token(user, token_id)
     auth.forget_user(user.id)
+
+
+@router.get("/connections")
+async def connections(user: User = Depends(current_user)):
+    return await oauth.list_connections(user)
+
+
+@router.delete("/connections/{client_id}", status_code=204)
+async def disconnect(client_id: str, user: User = Depends(current_user)):
+    await oauth.disconnect(user, client_id)
