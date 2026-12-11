@@ -8,7 +8,10 @@ from decimal import Decimal
 from typing import Any
 from urllib.parse import parse_qs
 
+import functools
+
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 
@@ -29,6 +32,26 @@ mcp = MCPServer(
 
 
 # ---------------------------------------------------------------- helpers
+
+
+def tool(fn):
+    """Register an MCP tool whose expected failures reach the model with their message.
+
+    The SDK hides the text of any exception that is not a ToolError, so the model
+    would only see "Error executing tool"; translate our errors into ToolError.
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await fn(*args, **kwargs)
+        except ServiceError as exc:
+            raise ToolError(exc.message) from exc
+        except DBError as exc:
+            raise ToolError(f"Database error: {exc.message}") from exc
+
+    return mcp.tool()(wrapper)
+
 
 
 async def _user(ctx: Context) -> User:
@@ -127,7 +150,7 @@ def _describe_expense(expense: dict[str, Any], names: dict[str, str]) -> dict[st
 # ---------------------------------------------------------------- tools
 
 
-@mcp.tool()
+@tool
 async def list_groups(ctx: Context) -> dict[str, Any]:
     """List the user's groups with their currency and the user's balance in each
     (positive = others owe the user, negative = the user owes)."""
@@ -141,7 +164,7 @@ async def list_groups(ctx: Context) -> dict[str, Any]:
     }
 
 
-@mcp.tool()
+@tool
 async def get_group(group: str, ctx: Context) -> dict[str, Any]:
     """Members, balances and suggested payments to settle up for one group.
 
@@ -153,7 +176,7 @@ async def get_group(group: str, ctx: Context) -> dict[str, Any]:
     return _summarize_group(await service.group_detail(user, g["id"]))
 
 
-@mcp.tool()
+@tool
 async def create_group(name: str, ctx: Context, currency: str = "CLP") -> dict[str, Any]:
     """Create a new group with the user as its first member.
 
@@ -166,7 +189,7 @@ async def create_group(name: str, ctx: Context, currency: str = "CLP") -> dict[s
     return {"group_id": group["id"], "name": group["name"], "currency": group["currency"]}
 
 
-@mcp.tool()
+@tool
 async def add_member(group: str, name: str, ctx: Context, email: str | None = None) -> dict[str, Any]:
     """Add a person to a group. If an email is given, they are linked to their account
     when they sign up or log in with it.
@@ -182,7 +205,7 @@ async def add_member(group: str, name: str, ctx: Context, email: str | None = No
     return {"member_id": member["id"], "name": member["display_name"], "group": g["name"]}
 
 
-@mcp.tool()
+@tool
 async def add_expense(
     group: str,
     description: str,
@@ -252,7 +275,7 @@ async def add_expense(
     return {"saved": True, "group": g["name"], "currency": g["currency"], **_describe_expense(expense, names)}
 
 
-@mcp.tool()
+@tool
 async def list_expenses(group: str, ctx: Context, limit: int = 20) -> dict[str, Any]:
     """Most recent expenses in a group, newest first.
 
@@ -268,7 +291,7 @@ async def list_expenses(group: str, ctx: Context, limit: int = 20) -> dict[str, 
     return {"group": g["name"], "currency": g["currency"], "expenses": [_describe_expense(e, names) for e in expenses]}
 
 
-@mcp.tool()
+@tool
 async def update_expense(
     expense_id: str,
     ctx: Context,
@@ -338,7 +361,7 @@ async def update_expense(
     return {"updated": True, **_describe_expense(expense, names)}
 
 
-@mcp.tool()
+@tool
 async def delete_expense(expense_id: str, ctx: Context) -> dict[str, Any]:
     """Delete an expense by id (get ids from list_expenses)."""
     user = await _user(ctx)
@@ -346,7 +369,7 @@ async def delete_expense(expense_id: str, ctx: Context) -> dict[str, Any]:
     return {"deleted": True, "description": expense["description"], "amount": _num(expense["amount"])}
 
 
-@mcp.tool()
+@tool
 async def record_payment(
     group: str,
     from_person: str,

@@ -38,7 +38,7 @@ create table if not exists public.expenses (
   group_id uuid not null references public.groups (id) on delete cascade,
   description text not null check (length(trim(description)) > 0),
   amount numeric(14, 2) not null check (amount > 0),
-  paid_by uuid not null references public.group_members (id),
+  paid_by uuid not null references public.group_members (id) on delete cascade,
   split_type text not null default 'equal'
     check (split_type in ('equal', 'exact', 'percent', 'shares')),
   category text,
@@ -52,7 +52,7 @@ create index if not exists expenses_group_idx on public.expenses (group_id, expe
 
 create table if not exists public.expense_splits (
   expense_id uuid not null references public.expenses (id) on delete cascade,
-  member_id uuid not null references public.group_members (id),
+  member_id uuid not null references public.group_members (id) on delete cascade,
   amount numeric(14, 2) not null check (amount >= 0),
   primary key (expense_id, member_id)
 );
@@ -61,8 +61,8 @@ create index if not exists expense_splits_member_idx on public.expense_splits (m
 create table if not exists public.settlements (
   id uuid primary key default gen_random_uuid(),
   group_id uuid not null references public.groups (id) on delete cascade,
-  from_member uuid not null references public.group_members (id),
-  to_member uuid not null references public.group_members (id),
+  from_member uuid not null references public.group_members (id) on delete cascade,
+  to_member uuid not null references public.group_members (id) on delete cascade,
   amount numeric(14, 2) not null check (amount > 0),
   settled_on date not null default current_date,
   notes text,
@@ -82,6 +82,18 @@ create table if not exists public.api_tokens (
   last_used_at timestamptz
 );
 create index if not exists api_tokens_user_idx on public.api_tokens (user_id);
+
+-- Deleting a group cascades to its members, and from members to their expenses,
+-- splits and payments (the app refuses to remove a member who has any of those).
+-- These statements upgrade databases created before the cascades were added.
+alter table public.expenses drop constraint if exists expenses_paid_by_fkey,
+  add constraint expenses_paid_by_fkey foreign key (paid_by) references public.group_members (id) on delete cascade;
+alter table public.expense_splits drop constraint if exists expense_splits_member_id_fkey,
+  add constraint expense_splits_member_id_fkey foreign key (member_id) references public.group_members (id) on delete cascade;
+alter table public.settlements drop constraint if exists settlements_from_member_fkey,
+  add constraint settlements_from_member_fkey foreign key (from_member) references public.group_members (id) on delete cascade;
+alter table public.settlements drop constraint if exists settlements_to_member_fkey,
+  add constraint settlements_to_member_fkey foreign key (to_member) references public.group_members (id) on delete cascade;
 
 alter table public.profiles enable row level security;
 alter table public.groups enable row level security;
