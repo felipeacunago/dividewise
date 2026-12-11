@@ -1,12 +1,11 @@
 """MCP server: lets an assistant (e.g. Claude) read groups and add expenses for the token's owner.
 
-Authentication: send a DivideWise API token as `Authorization: Bearer dw_...`
-(or as the `?token=dw_...` query parameter for clients that cannot set headers).
+Authentication: send a DivideWise API token as `Authorization: Bearer dw_...`.
+Tokens are only accepted in the header: URLs end up in request logs.
 """
 
 from decimal import Decimal
 from typing import Any
-from urllib.parse import parse_qs
 
 import functools
 
@@ -54,16 +53,19 @@ def tool(fn):
 
 
 
-def _credential(headers, query_string: str) -> str | None:
-    return auth.bearer(headers.get("authorization")) or (parse_qs(query_string).get("token") or [None])[0]
+_STATE_KEY = "dividewise_user"
 
 
 async def _user(ctx: Context) -> User:
+    """The user that require_token authenticated for this HTTP request."""
     request = ctx.request_context.request
+    user = (getattr(request, "scope", None) or {}).get("state", {}).get(_STATE_KEY)
+    if user is not None:
+        return user
+    # Not expected (require_token always runs first), but never act without a check.
     headers = getattr(request, "headers", None) or {}
-    query = str(getattr(request, "url", "")).partition("?")[2]
     try:
-        return await auth.user_from_api_token(_credential(headers, query))
+        return await auth.user_from_api_token(auth.bearer(headers.get("authorization")))
     except auth.AuthError as exc:
         raise ServiceError(str(exc))
 
@@ -418,14 +420,15 @@ mcp_app = mcp.streamable_http_app(
 
 
 def require_token(app):
-    """Reject unauthenticated MCP requests with 401 before they reach the MCP transport."""
+    """Authenticate every MCP request against the database (no caching, so a revoked or
+    expired token stops working immediately) and hand the user to the tools via scope state."""
 
     async def wrapped(scope, receive, send):
         if scope["type"] != "http":
             return await app(scope, receive, send)
         headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
         try:
-            await auth.user_from_api_token(_credential(headers, scope.get("query_string", b"").decode()))
+            user = await auth.user_from_api_token(auth.bearer(headers.get("authorization")))
         except DBError as exc:
             response = JSONResponse({"error": "database_error", "detail": exc.message}, status_code=502)
             return await response(scope, receive, send)
@@ -436,6 +439,7 @@ def require_token(app):
                 headers={"WWW-Authenticate": 'Bearer realm="dividewise"'},
             )
             return await response(scope, receive, send)
+        scope.setdefault("state", {})[_STATE_KEY] = user
         return await app(scope, receive, send)
 
     return wrapped

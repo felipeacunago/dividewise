@@ -58,6 +58,7 @@ class SettlementIn(BaseModel):
 
 class TokenIn(BaseModel):
     name: str = Field(default="Claude")
+    expires_in_days: int | None = 90
 
 
 @router.get("/me")
@@ -149,7 +150,7 @@ async def tokens(user: User = Depends(current_user)):
 
 @router.post("/tokens", status_code=201)
 async def create_token(body: TokenIn, user: User = Depends(current_user)):
-    return await service.create_token(user, body.name)
+    return await service.create_token(user, body.name, body.expires_in_days)
 
 
 @router.delete("/tokens/{token_id}", status_code=204)

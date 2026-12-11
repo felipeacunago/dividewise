@@ -79,8 +79,10 @@ create table if not exists public.api_tokens (
   token_hash text not null unique,
   token_prefix text not null,
   created_at timestamptz not null default now(),
-  last_used_at timestamptz
+  last_used_at timestamptz,
+  expires_at timestamptz -- null = never expires
 );
+alter table public.api_tokens add column if not exists expires_at timestamptz;
 create index if not exists api_tokens_user_idx on public.api_tokens (user_id);
 
 alter table public.users enable row level security;

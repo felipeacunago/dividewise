@@ -9,7 +9,7 @@ import re
 import secrets
 import unicodedata
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from typing import Any
 
@@ -493,23 +493,49 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+TOKEN_LIFETIMES_DAYS = (30, 90, 365)  # None (never expires) is also allowed
+LAST_USED_RESOLUTION = timedelta(minutes=5)
+
+
 async def list_tokens(user: User) -> list[dict[str, Any]]:
     return await db.select(
         "api_tokens",
-        {"user_id": f"eq.{user.id}", "select": "id,name,token_prefix,created_at,last_used_at", "order": "created_at.desc"},
+        {
+            "user_id": f"eq.{user.id}",
+            "select": "id,name,token_prefix,created_at,last_used_at,expires_at",
+            "order": "created_at.desc",
+        },
     )
 
 
-async def create_token(user: User, name: str) -> dict[str, Any]:
+async def create_token(user: User, name: str, expires_in_days: int | None = 90) -> dict[str, Any]:
     name = (name or "").strip() or "Claude"
+    if expires_in_days is not None and expires_in_days not in TOKEN_LIFETIMES_DAYS:
+        raise ServiceError(f"expires_in_days must be one of {TOKEN_LIFETIMES_DAYS} or null")
+    expires_at = (
+        (datetime.now(timezone.utc) + timedelta(days=expires_in_days)).isoformat() if expires_in_days else None
+    )
     token = TOKEN_PREFIX + secrets.token_urlsafe(32)
     row = (
         await db.insert(
             "api_tokens",
-            {"user_id": user.id, "name": name, "token_hash": hash_token(token), "token_prefix": token[:10]},
+            {
+                "user_id": user.id,
+                "name": name,
+                "token_hash": hash_token(token),
+                "token_prefix": token[:10],
+                "expires_at": expires_at,
+            },
         )
     )[0]
-    return {"id": row["id"], "name": name, "token": token, "token_prefix": row["token_prefix"], "created_at": row["created_at"]}
+    return {
+        "id": row["id"],
+        "name": name,
+        "token": token,
+        "token_prefix": row["token_prefix"],
+        "created_at": row["created_at"],
+        "expires_at": row["expires_at"],
+    }
 
 
 async def revoke_token(user: User, token_id: str) -> None:
@@ -519,16 +545,22 @@ async def revoke_token(user: User, token_id: str) -> None:
 
 
 async def user_from_token(token: str) -> User | None:
-    row = await db.select_one("api_tokens", {"token_hash": f"eq.{hash_token(token)}", "select": "id,user_id"})
-    if row is None:
+    """The owner of a valid (existing, unexpired) token, or None."""
+    now = datetime.now(timezone.utc)
+    row = await db.select_one(
+        "api_tokens",
+        {
+            "token_hash": f"eq.{hash_token(token)}",
+            "or": f"(expires_at.is.null,expires_at.gt.\"{now.isoformat()}\")",
+            "select": "id,user_id,last_used_at,users(email,display_name)",
+        },
+    )
+    if row is None or not row.get("users"):
         return None
-    profile = await db.select_one("users", {"id": f"eq.{row['user_id']}"})
-    if profile is None:
-        return None
-    try:
-        await db.update(
-            "api_tokens", {"id": f"eq.{row['id']}"}, {"last_used_at": datetime.now(timezone.utc).isoformat()}
-        )
-    except DBError:
-        pass
-    return User(id=row["user_id"], email=profile["email"], name=profile["display_name"])
+    last_used = row.get("last_used_at")
+    if last_used is None or now - datetime.fromisoformat(last_used) > LAST_USED_RESOLUTION:
+        try:
+            await db.update("api_tokens", {"id": f"eq.{row['id']}"}, {"last_used_at": now.isoformat()})
+        except DBError:
+            pass
+    return User(id=row["user_id"], email=row["users"]["email"], name=row["users"]["display_name"])

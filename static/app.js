@@ -515,13 +515,29 @@ async function renderSettings() {
     </div>
     <div class="card"><h2>Conectar con Claude (MCP)</h2>
       <p>DivideWise tiene un servidor MCP para que Claude pueda agregar gastos y revisar saldos por ti. Crea un token y úsalo para conectar.</p>
-      <form id="new-token" class="inline-input"><input id="tname" placeholder="Nombre del token (ej: Claude Code)" value="Claude"><button type="submit">Crear token</button></form>
+      <form id="new-token">
+        <div class="inline-input">
+          <input id="tname" placeholder="Nombre del token (ej: Claude Code)" value="Claude" aria-label="Nombre del token">
+          <select id="texp" aria-label="Vencimiento" style="width:auto">
+            <option value="30">Vence en 30 días</option>
+            <option value="90" selected>Vence en 90 días</option>
+            <option value="365">Vence en 1 año</option>
+            <option value="">Sin vencimiento</option>
+          </select>
+          <button type="submit">Crear token</button>
+        </div>
+        <p class="small muted">El token da acceso completo a tus grupos. Revócalo si ya no lo usas.</p>
+      </form>
       <div id="token-out"></div>
-      <h3 class="mt">Tokens activos</h3>
-      ${tokens.length ? `<ul class="list">${tokens.map((t) => `
+      <h3 class="mt">Tus tokens</h3>
+      ${tokens.length ? `<ul class="list">${tokens.map((t) => {
+        const expired = t.expires_at && new Date(t.expires_at) <= new Date();
+        const expiry = !t.expires_at ? "sin vencimiento" : expired ? `<span class="neg">venció el ${fmtDate(t.expires_at)}</span>` : `vence el ${fmtDate(t.expires_at)}`;
+        return `
         <li class="row"><span class="grow"><b>${esc(t.name)}</b> <code>${esc(t.token_prefix)}…</code><br>
-          <span class="small muted">creado ${fmtDate(t.created_at)}${t.last_used_at ? ` · último uso ${fmtDate(t.last_used_at)}` : " · sin uso"}</span></span>
-          <button class="danger small" data-revoke="${t.id}">Revocar</button></li>`).join("")}</ul>`
+          <span class="small muted">creado ${fmtDate(t.created_at)} · ${expiry}${t.last_used_at ? ` · último uso ${fmtDate(t.last_used_at)}` : " · sin uso"}</span></span>
+          <button class="danger small" data-revoke="${t.id}">${expired ? "Eliminar" : "Revocar"}</button></li>`;
+      }).join("")}</ul>`
       : `<p class="muted small">No tienes tokens.</p>`}
       <h3 class="mt">URL del servidor MCP</h3><pre>${esc(mcpUrl)}</pre>
     </div>`;
@@ -536,15 +552,16 @@ async function renderSettings() {
   view.querySelector("#new-token").onsubmit = async (ev) => {
     ev.preventDefault();
     await withBusy(ev.submitter, async () => {
-      const t = await api("/tokens", { method: "POST", body: { name: view.querySelector("#tname").value } });
+      const exp = view.querySelector("#texp").value;
+      const t = await api("/tokens", { method: "POST", body: { name: view.querySelector("#tname").value, expires_in_days: exp ? Number(exp) : null } });
       const out = view.querySelector("#token-out");
       out.innerHTML = `
         <div class="card mt" style="border-color:var(--brand)">
           <p><b>Copia tu token ahora</b>, no se volverá a mostrar:</p><pre>${esc(t.token)}</pre>
           <p class="small">Claude Code (terminal):</p>
           <pre>claude mcp add --transport http dividewise ${esc(mcpUrl)} --header "Authorization: Bearer ${esc(t.token)}"</pre>
-          <p class="small">Clientes que solo aceptan una URL:</p>
-          <pre>${esc(mcpUrl)}?token=${esc(t.token)}</pre>
+          <p class="small">Otros clientes MCP: usa la URL de arriba y envía el token en el encabezado <code>Authorization: Bearer …</code>.</p>
+          ${t.expires_at ? `<p class="small muted">Vence el ${fmtDate(t.expires_at)}.</p>` : ""}
           <button class="secondary small" id="refresh">Listo</button>
         </div>`;
       out.querySelector("#refresh").onclick = renderSettings;

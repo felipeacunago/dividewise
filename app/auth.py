@@ -23,7 +23,7 @@ IAP_JWKS_URL = "https://www.gstatic.com/iap/verify/public_key-jwk"
 IAP_ISSUER = "https://cloud.google.com/iap"
 
 _iap_jwks: PyJWKClient | None = None
-# Short in-memory caches so each request does not hit the database to find its user.
+# Short in-memory cache of IAP email -> user, so each page load does not hit the database.
 _cache: dict[str, tuple[float, User]] = {}
 _CACHE_TTL = 60.0
 
@@ -85,16 +85,13 @@ async def user_from_iap(headers) -> User:
 
 
 async def user_from_api_token(token: str | None) -> User:
+    """Checked against the database on every request: revocation and expiry apply immediately."""
     if not token or not token.startswith(service.TOKEN_PREFIX):
-        raise AuthError("Missing or malformed API token")
-    key = f"token:{service.hash_token(token)}"
-    cached = _cached(key)
-    if cached:
-        return cached
+        raise AuthError("Missing or malformed API token (send it as Authorization: Bearer dw_...)")
     user = await service.user_from_token(token)
     if user is None:
-        raise AuthError("Invalid API token")
-    return _remember(key, user)
+        raise AuthError("Invalid, revoked or expired API token")
+    return user
 
 
 def bearer(authorization: str | None) -> str | None:

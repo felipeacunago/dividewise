@@ -67,7 +67,10 @@ In the app, go to **Ajustes → Conectar con Claude**, create a token, then:
 claude mcp add --transport http dividewise https://dividewise-mcp-316948282598.us-central1.run.app/mcp --header "Authorization: Bearer dw_..."
 ```
 
-Clients that only accept a URL can use `https://dividewise-mcp-316948282598.us-central1.run.app/mcp?token=dw_...`.
+Tokens are accepted only in the `Authorization` header (never in the URL, which would end up in request logs).
+They expire after 30 days, 90 days (default) or 1 year, or never, as chosen when creating them, and each request
+is checked against the database, so revoking a token takes effect immediately. The database stores only a
+SHA-256 hash of each token.
 
 Tools: `list_groups`, `get_group`, `create_group`, `add_member`, `add_expense`, `list_expenses`,
 `update_expense`, `delete_expense`, `record_payment`. Groups and people can be named loosely
