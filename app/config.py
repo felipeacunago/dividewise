@@ -5,18 +5,25 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class Settings:
     supabase_url: str
-    supabase_publishable_key: str
     supabase_secret_key: str
-    supabase_jwks_url: str
+    # "web": UI + REST API, identity from IAP. "mcp": only /mcp, identity from API tokens.
+    app_role: str
+    # Expected `aud` of the IAP JWT, e.g. /projects/<number>/locations/<region>/services/<service>
+    iap_audience: str
+    # Public URL of the MCP service, shown in the settings page.
+    mcp_public_url: str
+    # Local development only: act as this email when there is no IAP header. Never set in Cloud Run.
+    dev_user_email: str
 
 
 def load_settings() -> Settings:
-    url = os.environ.get("SUPABASE_URL", "").rstrip("/")
     return Settings(
-        supabase_url=url,
-        supabase_publishable_key=os.environ.get("SUPABASE_PUBLISHABLE_KEY", ""),
+        supabase_url=os.environ.get("SUPABASE_URL", "").rstrip("/"),
         supabase_secret_key=os.environ.get("SUPABASE_SECRET_KEY", ""),
-        supabase_jwks_url=os.environ.get("SUPABASE_JWKS_URL", f"{url}/auth/v1/.well-known/jwks.json"),
+        app_role=os.environ.get("APP_ROLE", "web").lower(),
+        iap_audience=os.environ.get("IAP_AUDIENCE", ""),
+        mcp_public_url=os.environ.get("MCP_PUBLIC_URL", "").rstrip("/"),
+        dev_user_email=os.environ.get("DEV_USER_EMAIL", "").strip().lower(),
     )
 
 

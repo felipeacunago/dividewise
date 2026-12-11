@@ -1,4 +1,8 @@
-"""ASGI entrypoint: web app + REST API (FastAPI) and the MCP endpoint at /mcp."""
+"""ASGI entrypoint. One image, two roles (APP_ROLE):
+
+* web: the Spanish UI and its REST API, deployed behind IAP.
+* mcp: only the MCP endpoint at /mcp (plus /health), public but token-protected.
+"""
 
 import json
 from contextlib import asynccontextmanager
@@ -45,9 +49,7 @@ async def health() -> str:
 
 @web.get("/config.js")
 async def config_js() -> Response:
-    body = "window.DW_CONFIG = " + json.dumps(
-        {"supabaseUrl": settings.supabase_url, "supabasePublishableKey": settings.supabase_publishable_key}
-    ) + ";"
+    body = "window.DW_CONFIG = " + json.dumps({"mcpUrl": f"{settings.mcp_public_url}/mcp" if settings.mcp_public_url else ""}) + ";"
     return Response(body, media_type="application/javascript", headers={"Cache-Control": "no-store"})
 
 
@@ -60,8 +62,16 @@ web.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 async def app(scope, receive, send):
-    """Route /mcp to the MCP transport, everything else (and lifespan) to FastAPI."""
-    if scope["type"] == "http" and scope["path"].rstrip("/") == "/mcp":
-        scope = dict(scope, path="/mcp")
-        return await protected_mcp_app(scope, receive, send)
+    """Route /mcp to the MCP transport (mcp role), everything else (and lifespan) to FastAPI."""
+    if scope["type"] == "http":
+        path = scope["path"].rstrip("/") or "/"
+        if settings.app_role == "mcp":
+            if path == "/mcp":
+                return await protected_mcp_app(dict(scope, path="/mcp"), receive, send)
+            if path != "/health":
+                return await JSONResponse({"detail": "Not found"}, status_code=404)(scope, receive, send)
+        elif path == "/mcp":
+            return await JSONResponse({"detail": "MCP is served by the dividewise-mcp service"}, status_code=404)(
+                scope, receive, send
+            )
     return await web(scope, receive, send)

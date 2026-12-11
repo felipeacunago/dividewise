@@ -117,9 +117,6 @@ dialog::backdrop { background: rgba(0, 0, 0, .45); }
 #toast.show { transform: translateX(-50%) translateY(0); }
 #toast.error { background: var(--danger); }
 
-.auth { max-width: 400px; margin: 3rem auto; }
-.auth .hero { text-align: center; margin-bottom: 1.5rem; }
-.auth .hero .logo { width: 56px; height: 56px; font-size: 2rem; border-radius: 16px; margin-bottom: .5rem; }
 code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem; }
 pre { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: .75rem; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
 .empty { text-align: center; padding: 2rem 1rem; color: var(--muted); }

@@ -4,8 +4,10 @@
 # as environment variables at deploy time (never baked into the image).
 substitutions:
   _SERVICE: dividewise
+  _MCP_SERVICE: dividewise-mcp
   _AR_REPO: dividewise
   _RUNTIME_SA: dividewise-run@${PROJECT_ID}.iam.gserviceaccount.com
+  _SECRETS: SUPABASE_URL=dividewise-supabase-url:latest,SUPABASE_SECRET_KEY=dividewise-supabase-secret-key:latest
   _IMAGE: ${LOCATION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/app:${COMMIT_SHA}
 
 options:
@@ -36,26 +38,52 @@ steps:
     name: gcr.io/cloud-builders/docker
     args: [push, "${_IMAGE}"]
 
-  - id: deploy
+  # Same image, two services:
+  #   dividewise      web UI + REST API, behind IAP (identity = the Google account IAP verified)
+  #   dividewise-mcp  only /mcp, public, protected by DivideWise API tokens
+  # Only the image, env vars and secret references change here; IAP, access
+  # policies and scaling stay as configured on each service.
+  - id: deploy-mcp
     name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
     entrypoint: gcloud
     args:
       - run
       - deploy
-      - ${_SERVICE}
+      - ${_MCP_SERVICE}
       - --image=${_IMAGE}
       - --region=${LOCATION}
       - --service-account=${_RUNTIME_SA}
-      - --set-secrets=SUPABASE_URL=dividewise-supabase-url:latest,SUPABASE_PUBLISHABLE_KEY=dividewise-supabase-publishable-key:latest,SUPABASE_SECRET_KEY=dividewise-supabase-secret-key:latest,SUPABASE_JWKS_URL=dividewise-supabase-jwks-url:latest
+      - --set-env-vars=APP_ROLE=mcp
+      - --set-secrets=${_SECRETS}
       - --quiet
 
+  - id: deploy-web
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        MCP_URL=$(gcloud run services describe ${_MCP_SERVICE} --region ${LOCATION} --format 'value(status.url)')
+        gcloud run deploy ${_SERVICE} \
+          --image=${_IMAGE} \
+          --region=${LOCATION} \
+          --service-account=${_RUNTIME_SA} \
+          --set-env-vars=APP_ROLE=web,MCP_PUBLIC_URL=$$MCP_URL,IAP_AUDIENCE=/projects/${PROJECT_NUMBER}/locations/${LOCATION}/services/${_SERVICE} \
+          --set-secrets=${_SECRETS} \
+          --quiet
+
+  # The web service is behind IAP, so check the public MCP service, plus that
+  # the web service's latest revision is ready.
   - id: health-check
     name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
     entrypoint: bash
     args:
       - -c
       - |
-        URL=$(gcloud run services describe ${_SERVICE} --region ${LOCATION} --format 'value(status.url)')
+        READY=$(gcloud run services describe ${_SERVICE} --region ${LOCATION} --format 'value(status.conditions[0].status)')
+        [ "$$READY" = "True" ] || { echo "web service not ready"; exit 1; }
+        URL=$(gcloud run services describe ${_MCP_SERVICE} --region ${LOCATION} --format 'value(status.url)')
         for i in 1 2 3 4 5; do
           [ "$(curl -s -o /dev/null -w '%{http_code}' "$$URL/health")" = "200" ] && { echo healthy; exit 0; }
           sleep 5

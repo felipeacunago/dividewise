@@ -5,6 +5,7 @@ Every public function takes the acting user's id and checks group membership.
 
 import asyncio
 import hashlib
+import re
 import secrets
 import unicodedata
 from dataclasses import dataclass
@@ -155,34 +156,40 @@ def parse_date(value: Any) -> str | None:
         raise ServiceError(f"Invalid date {value!r}, expected YYYY-MM-DD")
 
 
-# ---------------------------------------------------------------- profiles
+# ---------------------------------------------------------------- users
 
 
-async def ensure_profile(user: User) -> dict[str, Any]:
-    """Create the profile on first login and attach pending group invitations by email."""
-    profile = await db.select_one("profiles", {"id": f"eq.{user.id}"})
-    if profile is None:
+def default_name(email: str) -> str:
+    local = email.split("@")[0]
+    return " ".join(p.capitalize() for p in re.split(r"[._+-]+", local) if p) or email
+
+
+async def user_for_email(email: str) -> User:
+    """Find the user for an IAP-verified email, creating it on the first visit."""
+    email = email.strip().lower()
+    row = await db.select_one("users", {"email": f"eq.{email}"})
+    if row is None:
         try:
-            profile = (await db.insert("profiles", {"id": user.id, "email": user.email, "display_name": user.name}))[0]
+            row = (await db.insert("users", {"email": email, "display_name": default_name(email)}))[0]
         except DBError:
-            profile = await db.select_one("profiles", {"id": f"eq.{user.id}"})
-    if user.email:
-        pending = await db.select(
-            "group_members", {"email": f"ilike.{user.email}", "user_id": "is.null", "select": "id,group_id"}
-        )
-        for row in pending:
+            row = await db.select_one("users", {"email": f"eq.{email}"})  # created concurrently
+            if row is None:
+                raise
+        # Claim the group invitations that were sent to this email before the first visit.
+        pending = await db.select("group_members", {"email": f"eq.{email}", "user_id": "is.null", "select": "id"})
+        for member in pending:
             try:
-                await db.update("group_members", {"id": f"eq.{row['id']}"}, {"user_id": user.id})
+                await db.update("group_members", {"id": f"eq.{member['id']}"}, {"user_id": row["id"]})
             except DBError:
                 pass  # already a member of that group through another row
-    return profile
+    return User(id=row["id"], email=email, name=row["display_name"])
 
 
 async def update_profile(user: User, display_name: str) -> dict[str, Any]:
     display_name = (display_name or "").strip()
     if not display_name:
         raise ServiceError("Name cannot be empty")
-    rows = await db.update("profiles", {"id": f"eq.{user.id}"}, {"display_name": display_name})
+    rows = await db.update("users", {"id": f"eq.{user.id}"}, {"display_name": display_name})
     return rows[0] if rows else {}
 
 
@@ -230,11 +237,10 @@ async def create_group(user: User, name: str, currency: str = "CLP") -> dict[str
         raise ServiceError("Group name cannot be empty")
     if len(currency) != 3 or not currency.isalpha():
         raise ServiceError("Currency must be a 3-letter ISO code, e.g. CLP")
-    profile = await ensure_profile(user)
     group = (await db.insert("groups", {"name": name, "currency": currency, "created_by": user.id}))[0]
     await db.insert(
         "group_members",
-        {"group_id": group["id"], "user_id": user.id, "email": user.email, "display_name": profile["display_name"]},
+        {"group_id": group["id"], "user_id": user.id, "email": user.email, "display_name": user.name},
     )
     return group
 
@@ -268,11 +274,11 @@ async def add_member(user: User, group_id: str, display_name: str, email: str | 
         raise ServiceError(f"{email} is already in the group")
     row: dict[str, Any] = {"group_id": group_id, "display_name": display_name, "email": email}
     if email:
-        profile = await db.select_one("profiles", {"email": f"ilike.{email}"})
-        if profile:
-            if any(m.get("user_id") == profile["id"] for m in members):
+        existing = await db.select_one("users", {"email": f"eq.{email}"})
+        if existing:
+            if any(m.get("user_id") == existing["id"] for m in members):
                 raise ServiceError(f"{email} is already in the group")
-            row["user_id"] = profile["id"]
+            row["user_id"] = existing["id"]
     return (await db.insert("group_members", row))[0]
 
 
@@ -496,7 +502,6 @@ async def list_tokens(user: User) -> list[dict[str, Any]]:
 
 async def create_token(user: User, name: str) -> dict[str, Any]:
     name = (name or "").strip() or "Claude"
-    await ensure_profile(user)
     token = TOKEN_PREFIX + secrets.token_urlsafe(32)
     row = (
         await db.insert(
@@ -517,11 +522,13 @@ async def user_from_token(token: str) -> User | None:
     row = await db.select_one("api_tokens", {"token_hash": f"eq.{hash_token(token)}", "select": "id,user_id"})
     if row is None:
         return None
-    profile = await db.select_one("profiles", {"id": f"eq.{row['user_id']}"}) or {}
+    profile = await db.select_one("users", {"id": f"eq.{row['user_id']}"})
+    if profile is None:
+        return None
     try:
         await db.update(
             "api_tokens", {"id": f"eq.{row['id']}"}, {"last_used_at": datetime.now(timezone.utc).isoformat()}
         )
     except DBError:
         pass
-    return User(id=row["user_id"], email=profile.get("email"), name=profile.get("display_name") or "")
+    return User(id=row["user_id"], email=profile["email"], name=profile["display_name"])

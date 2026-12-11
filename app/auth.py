@@ -1,11 +1,13 @@
-"""Resolve a bearer credential to a User.
+"""Who is calling?
 
-Two kinds of credentials are accepted:
-  * Supabase access tokens (JWTs signed with the project's asymmetric keys, verified via JWKS)
-  * DivideWise API tokens ("dw_..."), created in the app and used by MCP clients
+* Web service (behind IAP): the user is the Google account IAP signed in. We verify the
+  signed `x-goog-iap-jwt-assertion` header rather than trusting the plain email header.
+* MCP service (public): the caller presents a DivideWise API token ("dw_...") created
+  in the web app.
 """
 
 import asyncio
+import logging
 import time
 
 import jwt
@@ -15,62 +17,84 @@ from . import service
 from .config import settings
 from .service import User
 
-_jwks_client: PyJWKClient | None = None
+log = logging.getLogger(__name__)
 
-# Small in-memory cache so an MCP request is not looked up twice (wrapper + tool).
-_token_cache: dict[str, tuple[float, User]] = {}
-_TOKEN_CACHE_TTL = 60.0
+IAP_JWKS_URL = "https://www.gstatic.com/iap/verify/public_key-jwk"
+IAP_ISSUER = "https://cloud.google.com/iap"
+
+_iap_jwks: PyJWKClient | None = None
+# Short in-memory caches so each request does not hit the database to find its user.
+_cache: dict[str, tuple[float, User]] = {}
+_CACHE_TTL = 60.0
 
 
 class AuthError(Exception):
     pass
 
 
-def _verify_jwt(token: str) -> dict:
-    global _jwks_client
-    if _jwks_client is None:
-        _jwks_client = PyJWKClient(settings.supabase_jwks_url, cache_keys=True, lifespan=3600)
-    signing_key = _jwks_client.get_signing_key_from_jwt(token)
-    return jwt.decode(
-        token,
-        signing_key.key,
-        algorithms=["ES256", "RS256", "EdDSA"],
-        audience="authenticated",
-        issuer=f"{settings.supabase_url}/auth/v1",
-    )
+def _cached(key: str) -> User | None:
+    hit = _cache.get(key)
+    return hit[1] if hit and hit[0] > time.monotonic() else None
 
 
-async def user_from_jwt(token: str) -> User:
-    try:
-        claims = await asyncio.to_thread(_verify_jwt, token)
-    except Exception as exc:  # noqa: BLE001 - any failure means "not authenticated"
-        raise AuthError(f"Invalid session: {exc}") from exc
-    email = claims.get("email")
-    meta = claims.get("user_metadata") or {}
-    name = meta.get("display_name") or meta.get("full_name") or meta.get("name") or (email or "").split("@")[0]
-    return User(id=claims["sub"], email=email, name=name or "Usuario")
-
-
-async def user_from_api_token(token: str) -> User:
-    now = time.monotonic()
-    cached = _token_cache.get(token)
-    if cached and cached[0] > now:
-        return cached[1]
-    user = await service.user_from_token(token)
-    if user is None:
-        raise AuthError("Invalid API token")
-    _token_cache[token] = (now + _TOKEN_CACHE_TTL, user)
-    if len(_token_cache) > 1000:
-        _token_cache.clear()
+def _remember(key: str, user: User) -> User:
+    if len(_cache) > 1000:
+        _cache.clear()
+    _cache[key] = (time.monotonic() + _CACHE_TTL, user)
     return user
 
 
-async def resolve(credential: str | None) -> User:
-    if not credential:
-        raise AuthError("Missing credentials")
-    if credential.startswith(service.TOKEN_PREFIX):
-        return await user_from_api_token(credential)
-    return await user_from_jwt(credential)
+def forget_user(user_id: str) -> None:
+    """Drop cached entries for a user (after a profile change or token revocation)."""
+    for key in [k for k, (_, u) in _cache.items() if u.id == user_id]:
+        _cache.pop(key, None)
+
+
+def _verify_iap(assertion: str) -> dict:
+    global _iap_jwks
+    if _iap_jwks is None:
+        _iap_jwks = PyJWKClient(IAP_JWKS_URL, cache_keys=True, lifespan=3600)
+    key = _iap_jwks.get_signing_key_from_jwt(assertion)
+    if not settings.iap_audience:
+        raise AuthError("IAP_AUDIENCE is not configured")
+    try:
+        return jwt.decode(assertion, key.key, algorithms=["ES256"], audience=settings.iap_audience, issuer=IAP_ISSUER)
+    except jwt.InvalidAudienceError:
+        actual = jwt.decode(assertion, options={"verify_signature": False}).get("aud")
+        log.error("IAP audience mismatch: expected %r, got %r", settings.iap_audience, actual)
+        raise
+
+
+async def user_from_iap(headers) -> User:
+    assertion = headers.get("x-goog-iap-jwt-assertion")
+    if assertion:
+        try:
+            claims = await asyncio.to_thread(_verify_iap, assertion)
+        except AuthError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - any failure means "not authenticated"
+            raise AuthError(f"Invalid IAP assertion: {exc}") from exc
+        email = (claims.get("email") or "").lower()
+    elif settings.dev_user_email:
+        email = settings.dev_user_email
+    else:
+        raise AuthError("Missing IAP identity")
+    if not email:
+        raise AuthError("IAP identity has no email")
+    return _cached(f"email:{email}") or _remember(f"email:{email}", await service.user_for_email(email))
+
+
+async def user_from_api_token(token: str | None) -> User:
+    if not token or not token.startswith(service.TOKEN_PREFIX):
+        raise AuthError("Missing or malformed API token")
+    key = f"token:{service.hash_token(token)}"
+    cached = _cached(key)
+    if cached:
+        return cached
+    user = await service.user_from_token(token)
+    if user is None:
+        raise AuthError("Invalid API token")
+    return _remember(key, user)
 
 
 def bearer(authorization: str | None) -> str | None:

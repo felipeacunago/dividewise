@@ -1,7 +1,7 @@
-// DivideWise — interfaz web (español). Sin paso de build: módulo ES + supabase-js por CDN.
+// DivideWise — interfaz web (español). Sin paso de build: módulo ES.
+// La identidad la entrega IAP (cuenta de Google); no hay login propio.
 
 const cfg = window.DW_CONFIG || {};
-const sb = window.supabase.createClient(cfg.supabaseUrl, cfg.supabasePublishableKey);
 
 const view = document.getElementById("view");
 const nav = document.getElementById("nav");
@@ -20,9 +20,7 @@ const CATEGORIES = {
 const CURRENCIES = ["CLP", "USD", "EUR", "ARS", "PEN", "COP", "MXN", "BRL", "UYU", "BOB"];
 const SPLIT_LABELS = { equal: "Partes iguales", exact: "Montos exactos", percent: "Porcentajes", shares: "Partes" };
 
-let session = null;
 let me = null;
-let recoveryMode = false;
 
 // ------------------------------------------------------------------ utilidades
 
@@ -59,9 +57,6 @@ function toast(msg, isError = false) {
 }
 
 const ERRORS = {
-  "Invalid login credentials": "Correo o contraseña incorrectos.",
-  "Email not confirmed": "Debes confirmar tu correo antes de entrar. Revisa tu bandeja de entrada.",
-  "User already registered": "Ya existe una cuenta con ese correo.",
   "You are not a member of this group": "No eres miembro de este grupo.",
   "Group not found": "Grupo no encontrado.",
   "Expense not found": "Gasto no encontrado.",
@@ -71,7 +66,6 @@ const ERRORS = {
 function translateError(msg) {
   if (!msg) return "Ocurrió un error.";
   if (ERRORS[msg]) return ERRORS[msg];
-  if (/^Password should be at least/.test(msg)) return "La contraseña debe tener al menos 6 caracteres.";
   if (/Exact amounts add up to/.test(msg)) return "Los montos exactos no suman el total del gasto.";
   if (/Percentages must add up to 100/.test(msg)) return "Los porcentajes deben sumar 100.";
   if (/already a member called/.test(msg)) return "Ya hay un miembro con ese nombre.";
@@ -80,17 +74,13 @@ function translateError(msg) {
 }
 
 async function api(path, { method = "GET", body } = {}) {
-  const { data } = await sb.auth.getSession();
-  const token = data.session?.access_token;
   const res = await fetch(`/api${path}`, {
     method,
-    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (res.status === 401) {
-    await sb.auth.signOut();
-    throw new Error("Tu sesión expiró. Vuelve a entrar.");
-  }
+  if (res.status === 401) throw new Error("No pudimos identificarte. Recarga la página para volver a iniciar sesión con Google.");
   if (!res.ok) {
     let detail = res.statusText;
     try {
@@ -129,65 +119,6 @@ async function withBusy(button, fn) {
   try { return await fn(); }
   catch (e) { toast(e.message, true); }
   finally { if (button) { button.disabled = false; button.innerHTML = label; } }
-}
-
-// ------------------------------------------------------------------ autenticación
-
-function renderAuth(mode = "login") {
-  nav.hidden = true;
-  const titles = { login: "Entrar", signup: "Crear cuenta", reset: "Recuperar contraseña", newpass: "Nueva contraseña" };
-  view.innerHTML = `
-    <div class="auth">
-      <div class="hero"><span class="logo">÷</span><h1>DivideWise</h1><p class="muted">Divide gastos con amigos, sin enredos.</p></div>
-      <div class="card">
-        <h2>${titles[mode]}</h2>
-        <form id="auth-form">
-          ${mode === "signup" ? `<label for="name">Tu nombre</label><input id="name" required autocomplete="name">` : ""}
-          ${mode !== "newpass" ? `<label for="email">Correo</label><input id="email" type="email" required autocomplete="email">` : ""}
-          ${mode !== "reset" ? `<label for="password">Contraseña</label><input id="password" type="password" required minlength="6" autocomplete="${mode === "login" ? "current-password" : "new-password"}">` : ""}
-          <button class="full mt" type="submit">${titles[mode]}</button>
-        </form>
-        <hr>
-        <div class="small center">
-          ${mode === "login" ? `¿No tienes cuenta? <a href="#" data-mode="signup">Regístrate</a><br><a href="#" data-mode="reset">¿Olvidaste tu contraseña?</a>` : ""}
-          ${mode === "signup" || mode === "reset" ? `¿Ya tienes cuenta? <a href="#" data-mode="login">Entrar</a>` : ""}
-        </div>
-      </div>
-    </div>`;
-  view.querySelectorAll("[data-mode]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); renderAuth(a.dataset.mode); }));
-  const form = view.querySelector("#auth-form");
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const btn = form.querySelector("button");
-    const email = form.email?.value.trim();
-    const password = form.password?.value;
-    await withBusy(btn, async () => {
-      if (mode === "login") {
-        const { error } = await sb.auth.signInWithPassword({ email, password });
-        if (error) throw new Error(translateError(error.message));
-      } else if (mode === "signup") {
-        const { data, error } = await sb.auth.signUp({
-          email, password,
-          options: { data: { display_name: form.name.value.trim() }, emailRedirectTo: location.origin },
-        });
-        if (error) throw new Error(translateError(error.message));
-        if (!data.session) {
-          view.querySelector(".card").innerHTML = `<h2>Revisa tu correo 📬</h2><p>Te enviamos un enlace a <b>${esc(email)}</b> para confirmar tu cuenta. Después vuelve y entra.</p><button class="secondary full" id="back">Volver a entrar</button>`;
-          view.querySelector("#back").onclick = () => renderAuth("login");
-        }
-      } else if (mode === "reset") {
-        const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin });
-        if (error) throw new Error(translateError(error.message));
-        toast("Te enviamos un enlace para cambiar tu contraseña.");
-      } else if (mode === "newpass") {
-        const { error } = await sb.auth.updateUser({ password });
-        if (error) throw new Error(translateError(error.message));
-        recoveryMode = false;
-        toast("Contraseña actualizada.");
-        route();
-      }
-    });
-  });
 }
 
 // ------------------------------------------------------------------ grupos
@@ -576,7 +507,7 @@ function drawMembers(root) {
 async function renderSettings() {
   view.innerHTML = `<p class="muted center">Cargando…</p>`;
   const tokens = await api("/tokens");
-  const mcpUrl = `${location.origin}/mcp`;
+  const mcpUrl = cfg.mcpUrl || "(no configurada)";
   view.innerHTML = `
     <div class="card"><h2>Tu perfil</h2>
       <p class="small muted">${esc(me.email || "")}</p>
@@ -629,11 +560,12 @@ async function renderSettings() {
 // ------------------------------------------------------------------ router
 
 async function route() {
-  if (recoveryMode) return renderAuth("newpass");
-  if (!session) { me = null; return renderAuth("login"); }
-  nav.hidden = false;
   try {
-    if (!me) me = await api("/me");
+    if (!me) {
+      me = await api("/me");
+      nav.hidden = false;
+      document.getElementById("who").textContent = me.email;
+    }
     const hash = location.hash || "#/";
     nav.querySelectorAll("a").forEach((a) => a.classList.toggle("active", a.getAttribute("href") === hash));
     const g = hash.match(/^#\/g\/([0-9a-f-]+)/);
@@ -645,12 +577,5 @@ async function route() {
   }
 }
 
-document.getElementById("logout").onclick = async () => { await sb.auth.signOut(); location.hash = "#/"; };
 window.addEventListener("hashchange", route);
-
-sb.auth.onAuthStateChange((event, newSession) => {
-  const changed = (session?.user?.id || null) !== (newSession?.user?.id || null);
-  session = newSession;
-  if (event === "PASSWORD_RECOVERY") { recoveryMode = true; route(); return; }
-  if (changed || event === "INITIAL_SESSION") { me = null; route(); }
-});
+route();

@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from . import auth, service
@@ -11,9 +11,9 @@ from .service import User
 router = APIRouter(prefix="/api")
 
 
-async def current_user(authorization: str | None = Header(default=None)) -> User:
+async def current_user(request: Request) -> User:
     try:
-        return await auth.resolve(auth.bearer(authorization))
+        return await auth.user_from_iap(request.headers)
     except auth.AuthError as exc:
         raise HTTPException(status_code=401, detail=str(exc))
 
@@ -62,13 +62,14 @@ class TokenIn(BaseModel):
 
 @router.get("/me")
 async def me(user: User = Depends(current_user)) -> dict[str, Any]:
-    profile = await service.ensure_profile(user)
-    return {"id": user.id, "email": user.email, "display_name": profile.get("display_name", user.name)}
+    return {"id": user.id, "email": user.email, "display_name": user.name}
 
 
 @router.patch("/me")
 async def patch_me(body: ProfileIn, user: User = Depends(current_user)):
-    return await service.update_profile(user, body.display_name)
+    profile = await service.update_profile(user, body.display_name)
+    auth.forget_user(user.id)
+    return profile
 
 
 @router.get("/groups")
@@ -154,3 +155,4 @@ async def create_token(body: TokenIn, user: User = Depends(current_user)):
 @router.delete("/tokens/{token_id}", status_code=204)
 async def revoke_token(token_id: str, user: User = Depends(current_user)):
     await service.revoke_token(user, token_id)
+    auth.forget_user(user.id)

@@ -54,15 +54,16 @@ def tool(fn):
 
 
 
+def _credential(headers, query_string: str) -> str | None:
+    return auth.bearer(headers.get("authorization")) or (parse_qs(query_string).get("token") or [None])[0]
+
+
 async def _user(ctx: Context) -> User:
     request = ctx.request_context.request
     headers = getattr(request, "headers", None) or {}
-    credential = auth.bearer(headers.get("authorization"))
-    if not credential:
-        query = getattr(request, "query_params", None) or {}
-        credential = query.get("token")
+    query = str(getattr(request, "url", "")).partition("?")[2]
     try:
-        return await auth.resolve(credential)
+        return await auth.user_from_api_token(_credential(headers, query))
     except auth.AuthError as exc:
         raise ServiceError(str(exc))
 
@@ -423,11 +424,8 @@ def require_token(app):
         if scope["type"] != "http":
             return await app(scope, receive, send)
         headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
-        credential = auth.bearer(headers.get("authorization"))
-        if not credential:
-            credential = (parse_qs(scope.get("query_string", b"").decode()).get("token") or [None])[0]
         try:
-            await auth.resolve(credential)
+            await auth.user_from_api_token(_credential(headers, scope.get("query_string", b"").decode()))
         except DBError as exc:
             response = JSONResponse({"error": "database_error", "detail": exc.message}, status_code=502)
             return await response(scope, receive, send)
