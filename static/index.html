@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f766e">
+  <title>DivideWise</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%230f766e'/><text x='50' y='68' font-size='56' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='700'>÷</text></svg>">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/config.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a href="#/" class="brand"><span class="logo">÷</span> DivideWise</a>
+    <nav id="nav" hidden>
+      <a href="#/">Grupos</a>
+      <a href="#/ajustes">Ajustes</a>
+      <button id="logout" class="link">Salir</button>
+    </nav>
+  </header>
+  <main id="view"><p class="muted center">Cargando…</p></main>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <dialog id="modal"><div id="modal-body"></div></dialog>
+</body>
+</html>

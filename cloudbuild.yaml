@@ -1,0 +1,65 @@
+# Run by the Cloud Build trigger "dividewise-deploy" on every push to main.
+# $PROJECT_ID, $LOCATION and $COMMIT_SHA are filled in by Cloud Build.
+# Supabase credentials live in Secret Manager and are injected into Cloud Run
+# as environment variables at deploy time (never baked into the image).
+substitutions:
+  _SERVICE: dividewise
+  _AR_REPO: dividewise
+  _RUNTIME_SA: dividewise-run@${PROJECT_ID}.iam.gserviceaccount.com
+  _IMAGE: ${LOCATION}-docker.pkg.dev/${PROJECT_ID}/${_AR_REPO}/app:${COMMIT_SHA}
+
+options:
+  logging: CLOUD_LOGGING_ONLY # required when the trigger uses its own service account
+  dynamicSubstitutions: true
+
+steps:
+  - id: sanity-check
+    name: python:3.12-slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        pip install -q --root-user-action=ignore -r requirements.txt
+        SUPABASE_URL=https://example.supabase.co python -c "
+        from decimal import Decimal as D
+        from app.service import compute_splits
+        assert [s['amount'] for s in compute_splits(D('10000'), 'CLP', 'equal', ['a','b','c'])] == [D(3334), D(3333), D(3333)]
+        import app.main
+        print('sanity ok')
+        "
+
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    args: [build, -t, "${_IMAGE}", .]
+
+  - id: push
+    name: gcr.io/cloud-builders/docker
+    args: [push, "${_IMAGE}"]
+
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE}
+      - --image=${_IMAGE}
+      - --region=${LOCATION}
+      - --service-account=${_RUNTIME_SA}
+      - --set-secrets=SUPABASE_URL=dividewise-supabase-url:latest,SUPABASE_PUBLISHABLE_KEY=dividewise-supabase-publishable-key:latest,SUPABASE_SECRET_KEY=dividewise-supabase-secret-key:latest,SUPABASE_JWKS_URL=dividewise-supabase-jwks-url:latest
+      - --quiet
+
+  - id: health-check
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        URL=$(gcloud run services describe ${_SERVICE} --region ${LOCATION} --format 'value(status.url)')
+        for i in 1 2 3 4 5; do
+          [ "$(curl -s -o /dev/null -w '%{http_code}' "$$URL/health")" = "200" ] && { echo healthy; exit 0; }
+          sleep 5
+        done
+        echo "health check failed"; exit 1
+
+images: ["${_IMAGE}"]
