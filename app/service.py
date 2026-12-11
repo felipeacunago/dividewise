@@ -12,7 +12,9 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 from typing import Any
+from zoneinfo import ZoneInfo
 
+from .config import settings
 from .db import DBError, db
 
 ZERO_DECIMAL_CURRENCIES = {"CLP", "JPY", "KRW", "PYG", "VND", "ISK", "UGX", "XAF", "XOF"}
@@ -569,3 +571,109 @@ async def user_from_token(token: str) -> User | None:
         except DBError:
             pass
     return User(id=row["user_id"], email=row["users"]["email"], name=row["users"]["display_name"])
+
+
+# ---------------------------------------------------------------- search & reports
+
+PERIODS = (
+    "today", "yesterday", "this_week", "last_week", "this_month", "last_month",
+    "this_year", "last_year", "last_7_days", "last_30_days", "last_90_days",
+)
+SORTS = ("date_desc", "date_asc", "amount_desc", "amount_asc")
+GROUP_BYS = ("none", "day", "week", "month", "year", "category", "group", "payer")
+
+
+def today_local() -> date:
+    return datetime.now(ZoneInfo(settings.timezone)).date()
+
+
+def period_range(period: str, today: date | None = None) -> tuple[date, date]:
+    """Inclusive (from, to) dates for a named period, in the app's timezone. Weeks start on Monday."""
+    t = today or today_local()
+    month_start = t.replace(day=1)
+    week_start = t - timedelta(days=t.weekday())
+    ranges = {
+        "today": (t, t),
+        "yesterday": (t - timedelta(days=1), t - timedelta(days=1)),
+        "this_week": (week_start, week_start + timedelta(days=6)),
+        "last_week": (week_start - timedelta(days=7), week_start - timedelta(days=1)),
+        "this_month": (month_start, (month_start + timedelta(days=32)).replace(day=1) - timedelta(days=1)),
+        "last_month": ((month_start - timedelta(days=1)).replace(day=1), month_start - timedelta(days=1)),
+        "this_year": (date(t.year, 1, 1), date(t.year, 12, 31)),
+        "last_year": (date(t.year - 1, 1, 1), date(t.year - 1, 12, 31)),
+        "last_7_days": (t - timedelta(days=6), t),
+        "last_30_days": (t - timedelta(days=29), t),
+        "last_90_days": (t - timedelta(days=89), t),
+    }
+    if period not in ranges:
+        raise ServiceError(f"period must be one of {', '.join(PERIODS)}")
+    return ranges[period]
+
+
+def build_filters(
+    *,
+    group_ids: list[str] | None = None,
+    period: str | None = None,
+    date_from: Any = None,
+    date_to: Any = None,
+    text: str | None = None,
+    categories: list[str] | None = None,
+    paid_by: list[str] | None = None,
+    participants: list[str] | None = None,
+    min_amount: Any = None,
+    max_amount: Any = None,
+    involving_me: bool = False,
+) -> dict[str, Any]:
+    """Validated filter object for the dw_* SQL functions (absent key = no filter)."""
+    if period and (date_from or date_to):
+        raise ServiceError("Use either period or date_from/date_to, not both")
+    start, end = period_range(period) if period else (parse_date(date_from), parse_date(date_to))
+    start, end = (str(start) if start else None), (str(end) if end else None)
+    if start and end and start > end:
+        raise ServiceError("date_from must be on or before date_to")
+    lo = to_decimal(min_amount, "min_amount") if min_amount is not None else None
+    hi = to_decimal(max_amount, "max_amount") if max_amount is not None else None
+    if lo is not None and hi is not None and lo > hi:
+        raise ServiceError("min_amount must not exceed max_amount")
+    filters = {
+        "group_ids": group_ids,
+        "date_from": start,
+        "date_to": end,
+        "text": (text or "").strip() or None,
+        "categories": [c.strip().lower() for c in categories] if categories else None,
+        "paid_by": paid_by,
+        "participants": participants,
+        "min_amount": str(lo) if lo is not None else None,
+        "max_amount": str(hi) if hi is not None else None,
+        "involving_me": True if involving_me else None,
+    }
+    return {k: v for k, v in filters.items() if v is not None}
+
+
+async def search_expenses(
+    user: User, filters: dict[str, Any], sort: str = "date_desc", limit: int = 20, offset: int = 0
+) -> dict[str, Any]:
+    if sort not in SORTS:
+        raise ServiceError(f"sort must be one of {', '.join(SORTS)}")
+    limit, offset = max(1, min(int(limit), 200)), max(0, int(offset))
+    rows = await db.rpc(
+        "dw_search_expenses",
+        {"p_user_id": user.id, "p_filters": filters, "p_sort": sort, "p_limit": limit, "p_offset": offset},
+    )
+    total = rows[0]["total_count"] if rows else 0
+    return {"total_count": total, "has_more": offset + len(rows) < total, "rows": rows}
+
+
+async def spending_summary(user: User, filters: dict[str, Any], group_by: str = "none") -> list[dict[str, Any]]:
+    if group_by not in GROUP_BYS:
+        raise ServiceError(f"group_by must be one of {', '.join(GROUP_BYS)}")
+    return await db.rpc("dw_spending_summary", {"p_user_id": user.id, "p_filters": filters, "p_group_by": group_by})
+
+
+async def members_of_user_groups(user: User, group_ids: list[str] | None) -> list[dict[str, Any]]:
+    """Members of the user's groups (optionally only some groups), with each group's id."""
+    mine = await db.select("group_members", {"user_id": f"eq.{user.id}", "select": "group_id"})
+    ids = [m["group_id"] for m in mine if group_ids is None or m["group_id"] in group_ids]
+    if not ids:
+        return []
+    return await db.select("group_members", {"group_id": f"in.({','.join(ids)})"})

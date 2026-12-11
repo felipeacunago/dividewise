@@ -77,5 +77,11 @@ Clients without OAuth support can use a static API token from *Ajustes* in the `
 (never in the URL). Static tokens expire after 30 days, 90 days (default), 1 year or never.
 
 Tools: `list_groups`, `get_group`, `create_group`, `add_member`, `add_expense`, `list_expenses`,
-`update_expense`, `delete_expense`, `record_payment`. Groups and people can be named loosely
+`update_expense`, `delete_expense`, `record_payment`, `search_expenses`, `spending_summary`.
+
+`search_expenses` and `spending_summary` share one set of filters (groups, period or date range, text,
+categories, who paid, who participated, amount range, only-mine). Filtering and totals run in Postgres
+(`dw_*` functions in `supabase/schema.sql`, callable only with the secret key); totals are kept per
+currency and report *my share*, *I paid* and the *group total*. Periods such as `this_month` use
+`APP_TIMEZONE` (default `America/Santiago`). Groups and people can be named loosely
 (case- and accent-insensitive), and `"me"` means the token's owner.

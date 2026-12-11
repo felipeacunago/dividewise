@@ -100,23 +100,33 @@ async def _find_group(user: User, group: str) -> dict[str, Any]:
     raise ServiceError(f"No group matches '{group}'. Your groups: {names}")
 
 
-def _find_member(members: list[dict[str, Any]], who: str, me_id: str) -> dict[str, Any]:
+ME_WORDS = {"me", "yo", "i", "myself", "mi"}
+
+
+def _match_member(members: list[dict[str, Any]], who: str, me_id: str | None) -> dict[str, Any] | None:
+    """The member `who` refers to, None if nobody matches; raises if several match."""
     key = normalize(who)
-    if key in {"me", "yo", "i", "myself", "mi"}:
-        return next(m for m in members if m["id"] == me_id)
+    if key in ME_WORDS:
+        return next((m for m in members if m["id"] == me_id), None)
     for m in members:
         if m["id"] == who:
             return m
     exact = [m for m in members if normalize(m["display_name"]) == key or normalize(m.get("email") or "") == key]
     if len(exact) == 1:
         return exact[0]
-    partial = [m for m in members if key and key in normalize(m["display_name"])]
+    partial = exact or [m for m in members if key and key in normalize(m["display_name"])]
     if len(partial) == 1:
         return partial[0]
-    names = ", ".join(m["display_name"] for m in (partial or members))
     if partial:
-        raise ServiceError(f"'{who}' matches several members: {names}")
-    raise ServiceError(f"No member matches '{who}'. Members: {names}")
+        raise ServiceError(f"'{who}' matches several members: {', '.join(m['display_name'] for m in partial)}")
+    return None
+
+
+def _find_member(members: list[dict[str, Any]], who: str, me_id: str) -> dict[str, Any]:
+    member = _match_member(members, who, me_id)
+    if member is None:
+        raise ServiceError(f"No member matches '{who}'. Members: {', '.join(m['display_name'] for m in members)}")
+    return member
 
 
 def _num(value: Any) -> float | int:
@@ -418,6 +428,194 @@ async def record_payment(
         "to": receiver["display_name"],
         "amount": _num(row["amount"]),
         "currency": g["currency"],
+    }
+
+
+# ---------------------------------------------------------------- search & reports
+
+
+async def _filters(
+    user: User,
+    groups: list[str] | None,
+    period: str | None,
+    date_from: str | None,
+    date_to: str | None,
+    text: str | None,
+    categories: list[str] | None,
+    paid_by: list[str] | None,
+    participants: list[str] | None,
+    min_amount: float | None,
+    max_amount: float | None,
+    involving_me: bool,
+) -> dict[str, Any]:
+    """Turn the tools' human-friendly arguments (names, periods) into validated SQL filters."""
+    group_ids = [(await _find_group(user, g))["id"] for g in groups] if groups else None
+    member_filters: dict[str, list[str]] = {}
+    if paid_by or participants:
+        members = await service.members_of_user_groups(user, group_ids)
+        by_group: dict[str, list[dict[str, Any]]] = {}
+        for m in members:
+            by_group.setdefault(m["group_id"], []).append(m)
+        my_ids = {gid: next((m["id"] for m in ms if m.get("user_id") == user.id), None) for gid, ms in by_group.items()}
+        for key, names in (("paid_by", paid_by), ("participants", participants)):
+            ids: list[str] = []
+            for name in names or []:
+                # A person is a separate member row in each group: collect every group's match.
+                matched = [m["id"] for gid, ms in by_group.items() if (m := _match_member(ms, name, my_ids[gid]))]
+                if not matched:
+                    raise ServiceError(f"No member called '{name}' in the selected groups")
+                ids += matched
+            if ids:
+                member_filters[key] = ids
+    return service.build_filters(
+        group_ids=group_ids,
+        period=period,
+        date_from=date_from,
+        date_to=date_to,
+        text=text,
+        categories=categories,
+        paid_by=member_filters.get("paid_by"),
+        participants=member_filters.get("participants"),
+        min_amount=min_amount,
+        max_amount=max_amount,
+        involving_me=involving_me,
+    )
+
+
+FILTER_DOC = """
+    Filters (all optional, combined with AND):
+        groups: group names or ids; default all of the user's groups.
+        period: today, yesterday, this_week, last_week, this_month, last_month, this_year,
+            last_year, last_7_days, last_30_days, last_90_days (weeks start Monday). Or use:
+        date_from / date_to: YYYY-MM-DD, inclusive.
+        text: words in the description or notes (case- and accent-insensitive).
+        categories: e.g. comida, supermercado, transporte, alojamiento, entretenimiento,
+            servicios, otros.
+        paid_by: member names or "me" (who paid).
+        participants: member names or "me" (who shares the cost).
+        min_amount / max_amount: total expense amount.
+        involving_me: only expenses the user paid or has a share in."""
+
+
+def _with_filter_doc(fn):
+    fn.__doc__ = (fn.__doc__ or "") + FILTER_DOC
+    return fn
+
+
+@tool
+@_with_filter_doc
+async def search_expenses(
+    ctx: Context,
+    groups: list[str] | None = None,
+    period: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    text: str | None = None,
+    categories: list[str] | None = None,
+    paid_by: list[str] | None = None,
+    participants: list[str] | None = None,
+    min_amount: float | None = None,
+    max_amount: float | None = None,
+    involving_me: bool = False,
+    sort: str = "date_desc",
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Find expenses across the user's groups. Returns matching rows (each with the user's own
+    share) plus total_count and has_more for paging. Use spending_summary for totals instead of
+    adding up pages of results.
+
+    sort: date_desc (default), date_asc, amount_desc, amount_asc. limit: max 200. offset: for paging.
+    """
+    user = await _user(ctx)
+    filters = await _filters(
+        user, groups, period, date_from, date_to, text, categories, paid_by, participants,
+        min_amount, max_amount, involving_me,
+    )
+    result = await service.search_expenses(user, filters, sort, limit, offset)
+    return {
+        "date_from": filters.get("date_from"),
+        "date_to": filters.get("date_to"),
+        "total_count": result["total_count"],
+        "has_more": result["has_more"],
+        "expenses": [
+            {
+                "expense_id": r["expense_id"],
+                "date": r["expense_date"],
+                "group": r["group_name"],
+                "description": r["description"],
+                "category": r["category"],
+                "amount": _num(r["amount"]),
+                "currency": r["currency"],
+                "paid_by": r["paid_by_name"],
+                "my_share": _num(r["my_share"]),
+                "i_paid": r["i_paid"],
+                **({"notes": r["notes"]} if r.get("notes") else {}),
+            }
+            for r in result["rows"]
+        ],
+    }
+
+
+@tool
+@_with_filter_doc
+async def spending_summary(
+    ctx: Context,
+    group_by: str = "none",
+    groups: list[str] | None = None,
+    period: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    text: str | None = None,
+    categories: list[str] | None = None,
+    paid_by: list[str] | None = None,
+    participants: list[str] | None = None,
+    min_amount: float | None = None,
+    max_amount: float | None = None,
+    involving_me: bool = False,
+) -> dict[str, Any]:
+    """Totals of expenses matching the filters, computed in the database, e.g. "how much did I
+    spend on food last month" or "spending per month this year".
+
+    Each row has, per currency (amounts in different currencies are never added together):
+        my_share: the user's part of the expenses (what they consumed) - usually "how much I spent".
+        i_paid: what the user paid out of pocket for these expenses.
+        group_total: full amount of the matching expenses, everyone included.
+        expense_count.
+    Payments between members (record_payment) are not spending and are not included.
+
+    group_by: none (default), day, week (Monday start), month, year, category, group, payer.
+    """
+    user = await _user(ctx)
+    filters = await _filters(
+        user, groups, period, date_from, date_to, text, categories, paid_by, participants,
+        min_amount, max_amount, involving_me,
+    )
+    rows = await service.spending_summary(user, filters, group_by)
+    totals: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        t = totals.setdefault(r["currency"], {"currency": r["currency"], "expense_count": 0, "group_total": Decimal(0), "my_share": Decimal(0), "i_paid": Decimal(0)})
+        t["expense_count"] += r["expense_count"]
+        for k in ("group_total", "my_share", "i_paid"):
+            t[k] += Decimal(str(r[k]))
+    return {
+        "group_by": group_by,
+        "date_from": filters.get("date_from"),
+        "date_to": filters.get("date_to"),
+        "rows": [
+            {
+                "bucket": r["bucket"],
+                "currency": r["currency"],
+                "expense_count": r["expense_count"],
+                "my_share": _num(r["my_share"]),
+                "i_paid": _num(r["i_paid"]),
+                "group_total": _num(r["group_total"]),
+            }
+            for r in rows
+        ],
+        "totals_by_currency": [
+            {**t, **{k: _num(t[k]) for k in ("group_total", "my_share", "i_paid")}} for t in totals.values()
+        ],
     }
 
 

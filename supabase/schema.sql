@@ -190,3 +190,121 @@ revoke all on function public.save_expense(uuid, uuid, text, numeric, uuid, text
   from public, anon, authenticated;
 grant execute on function public.save_expense(uuid, uuid, text, numeric, uuid, text, text, text, date, text, uuid, jsonb)
   to service_role;
+
+-- ---------------------------------------------------------------- search & reporting
+-- Used by the MCP tools search_expenses and spending_summary. Filtering and totals run here so
+-- the app never downloads whole expense histories. Every function takes the acting user's id and
+-- only sees groups that user belongs to. Filters arrive as a jsonb object; absent keys mean "any":
+--   group_ids [uuid], date_from / date_to (YYYY-MM-DD, inclusive), text, categories [text],
+--   paid_by [member uuid], participants [member uuid], min_amount, max_amount, involving_me (bool)
+
+create extension if not exists unaccent with schema extensions;
+create extension if not exists pg_trgm with schema extensions;
+
+-- Lowercase, accent-free text for matching ("Panadería" -> "panaderia"). Immutable so it can be indexed.
+create or replace function public.dw_normalize(t text) returns text
+language sql immutable parallel safe
+as $$ select lower(extensions.unaccent('extensions.unaccent'::regdictionary, coalesce(t, ''))) $$;
+
+create index if not exists expenses_search_trgm_idx on public.expenses
+  using gin (public.dw_normalize(description || ' ' || coalesce(notes, '')) extensions.gin_trgm_ops);
+create index if not exists expenses_group_category_idx on public.expenses (group_id, category);
+create index if not exists expenses_paid_by_idx on public.expenses (paid_by);
+
+create or replace function public.dw_filtered_expenses(p_user_id uuid, p_filters jsonb)
+returns table (
+  expense_id uuid, group_id uuid, group_name text, currency text, expense_date date, description text,
+  category text, notes text, amount numeric, paid_by uuid, paid_by_name text, my_share numeric,
+  i_paid boolean, created_at timestamptz
+)
+language sql stable security definer
+set search_path = public, extensions
+as $$
+  with mine as (
+    select m.id as member_id, m.group_id
+      from group_members m
+     where m.user_id = p_user_id
+       and (p_filters -> 'group_ids' is null
+            or m.group_id in (select jsonb_array_elements_text(p_filters -> 'group_ids')::uuid))
+  ),
+  needle as (
+    -- escape LIKE wildcards in the user's text
+    select replace(replace(replace(dw_normalize(p_filters ->> 'text'), '\', '\\'), '%', '\%'), '_', '\_') as t
+  )
+  select e.id, e.group_id, g.name, g.currency, e.expense_date, e.description, e.category, e.notes, e.amount,
+         e.paid_by, pm.display_name, coalesce(ms.amount, 0), e.paid_by = mine.member_id, e.created_at
+    from expenses e
+    join mine on mine.group_id = e.group_id
+    join groups g on g.id = e.group_id
+    join group_members pm on pm.id = e.paid_by
+    left join expense_splits ms on ms.expense_id = e.id and ms.member_id = mine.member_id
+    cross join needle
+   where (p_filters ->> 'date_from' is null or e.expense_date >= (p_filters ->> 'date_from')::date)
+     and (p_filters ->> 'date_to' is null or e.expense_date <= (p_filters ->> 'date_to')::date)
+     and (p_filters ->> 'text' is null
+          or dw_normalize(e.description || ' ' || coalesce(e.notes, '')) like '%' || needle.t || '%')
+     and (p_filters -> 'categories' is null
+          or coalesce(e.category, 'otros') in (select jsonb_array_elements_text(p_filters -> 'categories')))
+     and (p_filters -> 'paid_by' is null
+          or e.paid_by in (select jsonb_array_elements_text(p_filters -> 'paid_by')::uuid))
+     and (p_filters -> 'participants' is null
+          or exists (select 1 from expense_splits s
+                      where s.expense_id = e.id and s.amount > 0
+                        and s.member_id in (select jsonb_array_elements_text(p_filters -> 'participants')::uuid)))
+     and (p_filters ->> 'min_amount' is null or e.amount >= (p_filters ->> 'min_amount')::numeric)
+     and (p_filters ->> 'max_amount' is null or e.amount <= (p_filters ->> 'max_amount')::numeric)
+     and (coalesce((p_filters ->> 'involving_me')::boolean, false) = false
+          or e.paid_by = mine.member_id or coalesce(ms.amount, 0) > 0)
+$$;
+
+create or replace function public.dw_search_expenses(
+  p_user_id uuid, p_filters jsonb, p_sort text default 'date_desc', p_limit int default 20, p_offset int default 0
+)
+returns table (
+  expense_id uuid, group_id uuid, group_name text, currency text, expense_date date, description text,
+  category text, notes text, amount numeric, paid_by_name text, my_share numeric, i_paid boolean, total_count bigint
+)
+language sql stable security definer
+set search_path = public, extensions
+as $$
+  select f.expense_id, f.group_id, f.group_name, f.currency, f.expense_date, f.description, f.category, f.notes,
+         f.amount, f.paid_by_name, f.my_share, f.i_paid, count(*) over ()
+    from dw_filtered_expenses(p_user_id, p_filters) f
+   order by
+     case when p_sort = 'amount_desc' then f.amount end desc nulls last,
+     case when p_sort = 'amount_asc' then f.amount end asc nulls last,
+     case when p_sort = 'date_asc' then f.expense_date end asc nulls last,
+     f.expense_date desc, f.created_at desc
+   limit least(greatest(coalesce(p_limit, 20), 1), 200)
+  offset greatest(coalesce(p_offset, 0), 0)
+$$;
+
+create or replace function public.dw_spending_summary(p_user_id uuid, p_filters jsonb, p_group_by text default 'none')
+returns table (
+  bucket text, currency text, expense_count bigint, group_total numeric, my_share numeric, i_paid numeric
+)
+language sql stable security definer
+set search_path = public, extensions
+as $$
+  select case p_group_by
+           when 'day' then to_char(f.expense_date, 'YYYY-MM-DD')
+           when 'week' then to_char(date_trunc('week', f.expense_date), 'YYYY-MM-DD')
+           when 'month' then to_char(f.expense_date, 'YYYY-MM')
+           when 'year' then to_char(f.expense_date, 'YYYY')
+           when 'category' then coalesce(f.category, 'otros')
+           when 'group' then f.group_name
+           when 'payer' then f.paid_by_name
+           else 'total'
+         end,
+         f.currency, count(*), sum(f.amount), sum(f.my_share), sum(case when f.i_paid then f.amount else 0 end)
+    from dw_filtered_expenses(p_user_id, p_filters) f
+   group by 1, 2
+   order by 1, 2
+$$;
+
+revoke all on function public.dw_filtered_expenses(uuid, jsonb) from public, anon, authenticated;
+revoke all on function public.dw_search_expenses(uuid, jsonb, text, int, int) from public, anon, authenticated;
+revoke all on function public.dw_spending_summary(uuid, jsonb, text) from public, anon, authenticated;
+grant execute on function public.dw_filtered_expenses(uuid, jsonb) to service_role;
+grant execute on function public.dw_search_expenses(uuid, jsonb, text, int, int) to service_role;
+grant execute on function public.dw_spending_summary(uuid, jsonb, text) to service_role;
