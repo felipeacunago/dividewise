@@ -1,0 +1,69 @@
+# Builds and tests the iPhone app on every branch. On main it also publishes a release with an unsigned .ipa
+# and the SideStore source; SideStore signs the app on the phone, so there are no secrets here.
+name: iOS app
+
+on:
+  push:
+    branches: ["**"]
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+
+env:
+  VERSION: 1.0.${{ github.run_number }}
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Generate the Xcode project
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Test
+        working-directory: ios
+        run: |
+          xcodebuild test -project DivideWise.xcodeproj -scheme DivideWise \
+            -destination "platform=iOS Simulator,name=iPhone 17" CODE_SIGNING_ALLOWED=NO
+      - name: Build the unsigned .ipa
+        working-directory: ios
+        run: |
+          xcodebuild build -project DivideWise.xcodeproj -scheme DivideWise -configuration Release \
+            -destination "generic/platform=iOS" -derivedDataPath build \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" CODE_SIGNING_ALLOWED=NO
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/DivideWise.app Payload/
+          zip -qry DivideWise.ipa Payload
+      - uses: actions/upload-artifact@v7
+        with:
+          name: DivideWise-ipa
+          path: ios/DivideWise.ipa
+          if-no-files-found: error
+
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: DivideWise-ipa
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="ios-v$VERSION"
+          python3 ios/make_source.py "$VERSION" "$GITHUB_RUN_NUMBER" DivideWise.ipa "$GITHUB_REPOSITORY" "$TAG" > sidestore.json
+          gh release create "$TAG" DivideWise.ipa sidestore.json --target "$GITHUB_SHA" --latest \
+            --title "DivideWise para iPhone $VERSION" --notes "IPA sin firma, para instalar con SideStore."

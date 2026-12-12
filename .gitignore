@@ -3,3 +3,7 @@ __pycache__/
 *.pyc
 .env
 .env.*
+ios/*.xcodeproj/
+ios/build/
+ios/Payload/
+*.ipa

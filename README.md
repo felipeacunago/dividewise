@@ -72,6 +72,20 @@ APP_ROLE=web .venv/bin/uvicorn app.main:app --reload --port 8080   # UI + API
 APP_ROLE=mcp .venv/bin/uvicorn app.main:app --reload --port 8081   # MCP
 ```
 
+## iPhone app
+
+`ios/` is a small SwiftUI app (sign-in, groups and balances) that uses the same `/api` through IAP. It signs in
+with its own OAuth client of type iOS (no secret) and asks Google for an ID token whose audience is the IAP web
+client; IAP accepts it as `Authorization: Bearer`. People need the same IAP access as for the web app.
+`scripts/iap_token_test.py` checks that flow from a terminal.
+
+GitHub Actions (`.github/workflows/ios.yml`) builds and tests it. On `main` it publishes a release with an unsigned
+`.ipa`, which [SideStore](https://docs.sidestore.io) signs and installs on the phone. Add this source in SideStore:
+
+```
+https://github.com/felipeacunago/dividewise/releases/latest/download/sidestore.json
+```
+
 ## Connecting Claude (MCP)
 
 MCP URL: `https://dividewise-mcp-316948282598.us-central1.run.app/mcp`
