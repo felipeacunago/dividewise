@@ -21,6 +21,8 @@ It also exposes an **MCP server** so an assistant like Claude can add expenses a
 ## One-time setup
 
 1. **Database:** open the Supabase SQL editor and run [`supabase/schema.sql`](supabase/schema.sql) (already done).
+   That file is the full current schema, for new databases. Changes to an existing one are in
+   [`supabase/migrations/`](supabase/migrations): run the new files there, in order, **before** pushing the code that needs them.
 2. **Who can use the app:** grant people IAP access to the web service:
 
    ```bash
@@ -29,6 +31,15 @@ It also exposes an **MCP server** so an assistant like Claude can add expenses a
    ```
 
    Add someone to a group by their Google email and the group appears for them on their first visit.
+
+## Currencies and spending periods
+
+Every expense and payment has its own currency; the group's currency is only the default for new ones.
+Nothing is converted: balances, suggested payments and totals are kept per currency, and a payment only
+settles debt in its own currency.
+
+The home page shows your share of the spending per period. Periods open on the 19th and run to the 18th of
+the next month (`BILLING_DAY` in `app/service.py`).
 
 ## Configuration
 

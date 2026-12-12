@@ -1,4 +1,5 @@
--- DivideWise schema. Run once in the Supabase SQL editor.
+-- DivideWise schema for a new database. Run once in the Supabase SQL editor.
+-- Existing databases are upgraded with the files in supabase/migrations instead.
 -- Users are identified by the Google account email that IAP verifies; Supabase Auth is not used.
 -- The backend talks to these tables with the secret key (which bypasses RLS).
 -- RLS is enabled with no policies, so the publishable key cannot read or write anything.
@@ -15,7 +16,7 @@ create table if not exists public.users (
 create table if not exists public.groups (
   id uuid primary key default gen_random_uuid(),
   name text not null check (length(trim(name)) > 0),
-  currency text not null default 'CLP',
+  currency text not null default 'CLP', -- default for new expenses; each expense has its own
   created_by uuid references public.users (id) on delete set null,
   created_at timestamptz not null default now()
 );
@@ -38,6 +39,7 @@ create table if not exists public.expenses (
   group_id uuid not null references public.groups (id) on delete cascade,
   description text not null check (length(trim(description)) > 0),
   amount numeric(14, 2) not null check (amount > 0),
+  currency text not null check (currency ~ '^[A-Z]{3}$'),
   paid_by uuid not null references public.group_members (id) on delete cascade,
   split_type text not null default 'equal'
     check (split_type in ('equal', 'exact', 'percent', 'shares')),
@@ -64,6 +66,7 @@ create table if not exists public.settlements (
   from_member uuid not null references public.group_members (id) on delete cascade,
   to_member uuid not null references public.group_members (id) on delete cascade,
   amount numeric(14, 2) not null check (amount > 0),
+  currency text not null check (currency ~ '^[A-Z]{3}$'),
   settled_on date not null default current_date,
   notes text,
   created_by uuid references public.users (id) on delete set null,
@@ -136,7 +139,26 @@ alter table public.oauth_requests enable row level security;
 alter table public.oauth_codes enable row level security;
 alter table public.oauth_tokens enable row level security;
 
+-- Expenses and payments saved without a currency take their group's default.
+create or replace function public.dw_default_currency() returns trigger
+language plpgsql
+set search_path = public
+as $$
+begin
+  if new.currency is null then
+    select g.currency into new.currency from groups g where g.id = new.group_id;
+  end if;
+  return new;
+end;
+$$;
+
+create or replace trigger expenses_default_currency before insert on public.expenses
+  for each row execute function public.dw_default_currency();
+create or replace trigger settlements_default_currency before insert on public.settlements
+  for each row execute function public.dw_default_currency();
+
 -- Create or replace an expense together with its splits in one transaction.
+-- p_currency null: the group's default for a new expense, unchanged for an existing one.
 -- p_splits: [{"member_id": "...", "amount": 123.45}, ...]
 create or replace function public.save_expense(
   p_expense_id uuid,
@@ -150,7 +172,8 @@ create or replace function public.save_expense(
   p_expense_date date,
   p_source text,
   p_created_by uuid,
-  p_splits jsonb
+  p_splits jsonb,
+  p_currency text default null
 ) returns uuid
 language plpgsql
 security definer
@@ -160,14 +183,15 @@ declare
   v_id uuid;
 begin
   if p_expense_id is null then
-    insert into expenses (group_id, description, amount, paid_by, split_type, category, notes,
+    insert into expenses (group_id, description, amount, currency, paid_by, split_type, category, notes,
                           expense_date, source, created_by)
-    values (p_group_id, p_description, p_amount, p_paid_by, p_split_type, p_category, p_notes,
+    values (p_group_id, p_description, p_amount, p_currency, p_paid_by, p_split_type, p_category, p_notes,
             coalesce(p_expense_date, current_date), coalesce(p_source, 'web'), p_created_by)
     returning id into v_id;
   else
     update expenses
-       set description = p_description, amount = p_amount, paid_by = p_paid_by,
+       set description = p_description, amount = p_amount,
+           currency = coalesce(p_currency, currency), paid_by = p_paid_by,
            split_type = p_split_type, category = p_category, notes = p_notes,
            expense_date = coalesce(p_expense_date, expense_date)
      where id = p_expense_id and group_id = p_group_id
@@ -186,9 +210,9 @@ begin
 end;
 $$;
 
-revoke all on function public.save_expense(uuid, uuid, text, numeric, uuid, text, text, text, date, text, uuid, jsonb)
+revoke all on function public.save_expense(uuid, uuid, text, numeric, uuid, text, text, text, date, text, uuid, jsonb, text)
   from public, anon, authenticated;
-grant execute on function public.save_expense(uuid, uuid, text, numeric, uuid, text, text, text, date, text, uuid, jsonb)
+grant execute on function public.save_expense(uuid, uuid, text, numeric, uuid, text, text, text, date, text, uuid, jsonb, text)
   to service_role;
 
 -- ---------------------------------------------------------------- search & reporting
@@ -231,7 +255,7 @@ as $$
     -- escape LIKE wildcards in the user's text
     select replace(replace(replace(dw_normalize(p_filters ->> 'text'), '\', '\\'), '%', '\%'), '_', '\_') as t
   )
-  select e.id, e.group_id, g.name, g.currency, e.expense_date, e.description, e.category, e.notes, e.amount,
+  select e.id, e.group_id, g.name, e.currency, e.expense_date, e.description, e.category, e.notes, e.amount,
          e.paid_by, pm.display_name, coalesce(ms.amount, 0), e.paid_by = mine.member_id, e.created_at
     from expenses e
     join mine on mine.group_id = e.group_id

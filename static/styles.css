@@ -103,6 +103,15 @@ input[type=checkbox] { width: auto; }
 .seg button { flex: 1; background: transparent; color: var(--muted); border: 0; border-radius: 0; padding: .45rem .3rem; font-size: .85rem; }
 .seg button.active { background: var(--brand); color: #fff; }
 
+.period { gap: .5rem; font-size: .9rem; }
+.spend { margin-top: 1rem; }
+.spend + .spend { border-top: 1px solid var(--line); padding-top: 1rem; }
+.spend-total { font-size: 2rem; font-weight: 700; line-height: 1.2; }
+.bars { list-style: none; margin: .75rem 0 0; padding: 0; display: grid; gap: .5rem; font-size: .9rem; }
+.bars li { display: grid; grid-template-columns: 9.5rem 1fr 7rem; align-items: center; gap: .6rem; }
+.bar { display: block; height: 10px; min-width: 2px; border-radius: 0 4px 4px 0; background: var(--brand); }
+@media (max-width: 480px) { .bars li { grid-template-columns: 8.5rem 1fr 6rem; } }
+
 .fab { position: fixed; right: 1.25rem; bottom: 1.25rem; border-radius: 999px; padding: .9rem 1.3rem; box-shadow: 0 6px 20px rgba(0,0,0,.2); }
 
 dialog { border: 0; border-radius: 16px; padding: 0; width: min(520px, 94vw); background: var(--card); color: var(--text); }

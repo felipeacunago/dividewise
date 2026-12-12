@@ -17,7 +17,16 @@ const CATEGORIES = {
   servicios: ["💡", "Servicios"],
   otros: ["🧾", "Otros"],
 };
-const CURRENCIES = ["CLP", "USD", "EUR", "ARS", "PEN", "COP", "MXN", "BRL", "UYU", "BOB"];
+const COMMON_CURRENCIES = ["CLP", "USD", "EUR", "ARS", "PEN", "COP", "MXN", "BRL", "UYU", "BOB"];
+const OTHER_CURRENCIES = (
+  "AED AFN ALL AMD AOA AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD BND BSD BTN BWP BYN BZD CAD CDF CHF CNY CRC CUP CVE CZK " +
+  "DJF DKK DOP DZD EGP ERN ETB FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK JMD JOD " +
+  "JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MYR MZN " +
+  "NAD NGN NIO NOK NPR NZD OMR PAB PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SOS SRD SSP STN " +
+  "SYP SZL THB TJS TMT TND TOP TRY TTD TWD TZS UAH UGX UZS VES VND VUV WST XAF XCD XOF XPF YER ZAR ZMW"
+).split(" ");
+// Igual que ZERO_DECIMAL_CURRENCIES en app/service.py.
+const ZERO_DECIMAL_CURRENCIES = ["CLP", "JPY", "KRW", "PYG", "VND", "ISK", "UGX", "XAF", "XOF"];
 const SPLIT_LABELS = { equal: "Partes iguales", exact: "Montos exactos", percent: "Porcentajes", shares: "Partes" };
 
 let me = null;
@@ -27,7 +36,7 @@ let me = null;
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
-const decimalsFor = (cur) => (["CLP", "JPY", "KRW", "PYG"].includes(cur) ? 0 : 2);
+const decimalsFor = (cur) => (ZERO_DECIMAL_CURRENCIES.includes(cur) ? 0 : 2);
 
 function fmt(amount, currency = "CLP") {
   const d = decimalsFor(currency);
@@ -36,6 +45,14 @@ function fmt(amount, currency = "CLP") {
   } catch {
     return `${currency} ${Number(amount).toFixed(d)}`;
   }
+}
+
+const currencyNames = new Intl.DisplayNames("es", { type: "currency" });
+
+function currencyOptions(selected) {
+  const option = (c) => `<option value="${c}" ${c === selected ? "selected" : ""}>${c} · ${esc(currencyNames.of(c))}</option>`;
+  const common = COMMON_CURRENCIES.includes(selected) || OTHER_CURRENCIES.includes(selected) ? COMMON_CURRENCIES : [selected, ...COMMON_CURRENCIES];
+  return `<optgroup label="Frecuentes">${common.map(option).join("")}</optgroup><optgroup label="Todas">${OTHER_CURRENCIES.map(option).join("")}</optgroup>`;
 }
 
 const today = () => new Date().toLocaleDateString("sv-SE"); // YYYY-MM-DD local
@@ -61,6 +78,7 @@ const ERRORS = {
   "Group not found": "Grupo no encontrado.",
   "Expense not found": "Gasto no encontrado.",
   "This member has expenses or payments and cannot be removed": "Este miembro tiene gastos o pagos y no se puede eliminar.",
+  "Currency must be a 3-letter ISO code, e.g. CLP": "Moneda no válida.",
   "Only the group creator can delete it": "Solo quien creó el grupo puede eliminarlo.",
 };
 function translateError(msg) {
@@ -125,9 +143,9 @@ async function withBusy(button, fn) {
 
 async function renderGroups() {
   view.innerHTML = `<p class="muted center">Cargando grupos…</p>`;
-  const groups = await api("/groups");
+  const [groups, dashboard] = await Promise.all([api("/groups"), api("/dashboard")]);
   const totals = {};
-  groups.forEach((g) => (totals[g.currency] = (totals[g.currency] || 0) + g.my_balance));
+  groups.forEach((g) => g.my_balances.forEach((b) => (totals[b.currency] = (totals[b.currency] || 0) + b.amount)));
   const totalText = Object.entries(totals)
     .filter(([, v]) => Math.abs(v) > 0.004)
     .map(([cur, v]) => `<span class="${v > 0 ? "pos" : "neg"}">${v > 0 ? "Te deben" : "Debes"} ${fmt(Math.abs(v), cur)}</span>`)
@@ -138,33 +156,70 @@ async function renderGroups() {
       <div class="row between"><div><h1>Hola, ${esc(me.display_name)} 👋</h1>
       <div class="summary">${totalText || `<span class="muted">Estás al día en todos tus grupos.</span>`}</div></div></div>
     </div>
+    <div class="card" id="dashboard"></div>
     <div class="card">
       <div class="row between"><h2>Tus grupos</h2><button id="new-group" class="small">+ Nuevo grupo</button></div>
       ${groups.length ? `<ul class="list">${groups.map((g) => `
         <li><a class="item" href="#/g/${g.id}">
           <span class="avatar">${esc(initials(g.name))}</span>
           <span class="grow truncate"><b>${esc(g.name)}</b><br><span class="small muted">${esc(g.currency)}</span></span>
-          <span class="amount small">${balanceText(g.my_balance, g.currency)}</span>
+          <span class="amount small">${balanceText(g.my_balances)}</span>
         </a></li>`).join("")}</ul>`
       : `<div class="empty">Aún no tienes grupos. Crea uno para empezar a dividir gastos.</div>`}
     </div>`;
   view.querySelector("#new-group").onclick = newGroupDialog;
+  drawDashboard(view.querySelector("#dashboard"), dashboard);
 }
 
-function balanceText(balance, currency) {
-  if (Math.abs(balance) < 0.005) return `<span class="muted">al día</span>`;
-  return balance > 0
-    ? `<span class="pos">te deben<br><b>${fmt(balance, currency)}</b></span>`
-    : `<span class="neg">debes<br><b>${fmt(-balance, currency)}</b></span>`;
+// Gastos del usuario en un período del 19 al 18 del mes siguiente. offset 0 = período en curso, -1 = anterior…
+function drawDashboard(root, data) {
+  const day = (iso) => fmtDate(iso, { day: "numeric", month: "short" });
+  root.innerHTML = `
+    <div class="row between wrap">
+      <div><h2>Tus gastos</h2><div class="small muted">${data.offset === 0 ? "Período en curso" : data.offset === -1 ? "Período anterior" : `Hace ${-data.offset} períodos`}</div></div>
+      <div class="row period">
+        <button class="secondary small" data-go="-1" aria-label="Período anterior">‹</button>
+        <span>${day(data.date_from)} – ${fmtDate(data.date_to)}</span>
+        <button class="secondary small" data-go="1" aria-label="Período siguiente" ${data.offset === 0 ? "disabled" : ""}>›</button>
+      </div>
+    </div>
+    ${data.currencies.length ? data.currencies.map((c) => `
+      <section class="spend">
+        <div class="spend-total">${fmt(c.my_share, c.currency)}</div>
+        <div class="small muted">Tu parte de ${c.expense_count} ${c.expense_count === 1 ? "gasto" : "gastos"} en ${esc(c.currency)} · pagaste ${fmt(c.i_paid, c.currency)} · período previo ${fmt(c.previous_my_share, c.currency)}</div>
+        ${c.categories.length ? `<ul class="bars">${c.categories.map((x) => {
+          const [icon, name] = CATEGORIES[x.category] || [CATEGORIES.otros[0], x.category];
+          const pct = (x.my_share / c.my_share) * 100;
+          return `<li title="${esc(name)}: ${pct.toFixed(0)}% del total"><span class="truncate">${icon} ${esc(name)}</span>
+            <span><span class="bar" style="width:${pct.toFixed(1)}%"></span></span><span class="amount">${fmt(x.my_share, c.currency)}</span></li>`;
+        }).join("")}</ul>` : ""}
+      </section>`).join("")
+    : `<div class="empty">No tienes gastos en este período.</div>`}`;
+  root.querySelectorAll("[data-go]").forEach((b) => (b.onclick = async () => {
+    root.querySelectorAll("[data-go]").forEach((x) => (x.disabled = true));
+    try { drawDashboard(root, await api(`/dashboard?offset=${data.offset + Number(b.dataset.go)}`)); }
+    catch (e) { toast(e.message, true); drawDashboard(root, data); }
+  }));
 }
+
+// balances: [{ currency, amount }], solo las monedas con saldo pendiente.
+function balanceText(balances, labels = ["te deben", "debes"]) {
+  if (!balances.length) return `<span class="muted">al día</span>`;
+  return balances.map(({ currency, amount }) =>
+    `<span class="${amount > 0 ? "pos" : "neg"}">${amount > 0 ? labels[0] : labels[1]} <b>${fmt(Math.abs(amount), currency)}</b></span>`
+  ).join("<br>");
+}
+
+const pendingBalances = (member) => member.balances.filter((b) => b.balance).map((b) => ({ currency: b.currency, amount: b.balance }));
 
 function newGroupDialog() {
   openModal(
     `<h2>Nuevo grupo</h2>
      <form id="f">
        <label for="gname">Nombre</label><input id="gname" required placeholder="Ej: Viaje a Pucón">
-       <label for="gcur">Moneda</label>
-       <select id="gcur">${CURRENCIES.map((c) => `<option>${c}</option>`).join("")}</select>
+       <label for="gcur">Moneda principal</label>
+       <select id="gcur">${currencyOptions("CLP")}</select>
+       <p class="small muted">Es la que se propone al agregar un gasto; cada gasto puede usar otra.</p>
        <div class="modal-actions"><button type="button" class="secondary" data-close>Cancelar</button><button type="submit">Crear</button></div>
      </form>`,
     (root) => {
@@ -213,9 +268,7 @@ function drawGroup() {
     <div class="card">
       <div class="row between">
         <div class="grow"><a href="#/" class="small">← Grupos</a><h1 class="truncate">${esc(group.name)}</h1>
-          <div class="summary">${mine && Math.abs(mine.balance) >= 0.005
-            ? (mine.balance > 0 ? `<span class="pos">Te deben ${fmt(mine.balance, group.currency)}</span>` : `<span class="neg">Debes ${fmt(-mine.balance, group.currency)}</span>`)
-            : `<span class="muted">Estás al día</span>`}</div>
+          <div class="summary">${mine ? balanceText(pendingBalances(mine), ["Te deben", "Debes"]) : ""}</div>
         </div>
         <button class="secondary small" id="settle">Liquidar</button>
       </div>
@@ -235,7 +288,7 @@ function drawGroup() {
 }
 
 function drawExpenses(root) {
-  const { group, expenses, settlements, me: myMember } = groupState;
+  const { expenses, settlements, me: myMember } = groupState;
   const items = [
     ...expenses.map((e) => ({ kind: "expense", date: e.expense_date, created: e.created_at, data: e })),
     ...settlements.map((s) => ({ kind: "payment", date: s.settled_on, created: s.created_at, data: s })),
@@ -252,7 +305,7 @@ function drawExpenses(root) {
       const s = it.data;
       return `<li><div class="item row" data-payment="${s.id}">${dateBox}<span class="cat">💸</span>
         <span class="grow"><b>${esc(memberName(s.from_member))}</b> pagó a <b>${esc(memberName(s.to_member))}</b>${s.notes ? `<br><span class="small muted">${esc(s.notes)}</span>` : ""}</span>
-        <span class="amount">${fmt(s.amount, group.currency)}</span></div></li>`;
+        <span class="amount">${fmt(s.amount, s.currency)}</span></div></li>`;
     }
     const e = it.data;
     const myShare = (e.expense_splits || []).find((s) => s.member_id === myMember.id)?.amount || 0;
@@ -260,11 +313,11 @@ function drawExpenses(root) {
     const mineDelta = (iPaid ? Number(e.amount) : 0) - Number(myShare);
     const [icon] = CATEGORIES[e.category] || CATEGORIES.otros;
     let mineText = `<span class="muted small">no participas</span>`;
-    if (Math.abs(mineDelta) >= 0.005) mineText = mineDelta > 0 ? `<span class="pos small">te deben<br>${fmt(mineDelta, group.currency)}</span>` : `<span class="neg small">debes<br>${fmt(-mineDelta, group.currency)}</span>`;
+    if (Math.abs(mineDelta) >= 0.005) mineText = mineDelta > 0 ? `<span class="pos small">te deben<br>${fmt(mineDelta, e.currency)}</span>` : `<span class="neg small">debes<br>${fmt(-mineDelta, e.currency)}</span>`;
     else if (myShare > 0 || iPaid) mineText = `<span class="muted small">sin saldo</span>`;
     return `<li><a href="#" class="item" data-expense="${e.id}">${dateBox}<span class="cat">${icon}</span>
       <span class="grow truncate"><b>${esc(e.description)}</b>${e.source === "mcp" ? `<span class="badge">Claude</span>` : ""}<br>
-      <span class="small muted">${esc(memberName(e.paid_by))} pagó ${fmt(e.amount, group.currency)}</span></span>
+      <span class="small muted">${esc(memberName(e.paid_by))} pagó ${fmt(e.amount, e.currency)}</span></span>
       <span class="amount">${mineText}</span></a></li>`;
   }).join("")}</ul></div>`;
 
@@ -282,7 +335,7 @@ function drawExpenses(root) {
 }
 
 function showExpense(e) {
-  const cur = groupState.group.currency;
+  const cur = e.currency;
   const [icon, catName] = CATEGORIES[e.category] || CATEGORIES.otros;
   openModal(
     `<div class="row"><span class="cat">${icon}</span><div class="grow"><h2>${esc(e.description)}</h2>
@@ -305,8 +358,8 @@ function showExpense(e) {
 
 function expenseDialog(existing = null) {
   const { group, members, me: myMember } = groupState;
-  const cur = group.currency;
-  const step = decimalsFor(cur) ? "0.01" : "1";
+  let cur = existing?.currency || group.currency;
+  const stepFor = (c) => (decimalsFor(c) ? "0.01" : "1");
   let splitType = existing?.split_type || "equal";
   const prevSplits = Object.fromEntries((existing?.expense_splits || []).map((s) => [s.member_id, Number(s.amount)]));
   const included = new Set(existing ? Object.keys(prevSplits) : members.map((m) => m.id));
@@ -316,9 +369,10 @@ function expenseDialog(existing = null) {
      <form id="f">
        <label for="desc">Descripción</label><input id="desc" required placeholder="Ej: Supermercado" value="${esc(existing?.description || "")}">
        <div class="row">
-         <div class="grow"><label for="amt">Monto (${esc(cur)})</label><input id="amt" type="number" inputmode="decimal" min="0" step="${step}" required value="${existing ? Number(existing.amount) : ""}"></div>
-         <div class="grow"><label for="date">Fecha</label><input id="date" type="date" value="${existing?.expense_date || today()}"></div>
+         <div class="grow"><label for="amt">Monto</label><input id="amt" type="number" inputmode="decimal" min="0" step="${stepFor(cur)}" required value="${existing ? Number(existing.amount) : ""}"></div>
+         <div class="grow"><label for="cur">Moneda</label><select id="cur">${currencyOptions(cur)}</select></div>
        </div>
+       <label for="date">Fecha</label><input id="date" type="date" value="${existing?.expense_date || today()}">
        <div class="row">
          <div class="grow"><label for="payer">Pagado por</label><select id="payer">${members.map((m) => `<option value="${m.id}" ${m.id === (existing?.paid_by || myMember.id) ? "selected" : ""}>${esc(m.id === myMember.id ? `${m.display_name} (tú)` : m.display_name)}</option>`).join("")}</select></div>
          <div class="grow"><label for="cat">Categoría</label><select id="cat">${Object.entries(CATEGORIES).map(([k, [i, n]]) => `<option value="${k}" ${k === (existing?.category || "otros") ? "selected" : ""}>${i} ${n}</option>`).join("")}</select></div>
@@ -368,6 +422,7 @@ function expenseDialog(existing = null) {
 
       root.querySelectorAll("[data-split]").forEach((b) => (b.onclick = () => { splitType = b.dataset.split; for (const k in values) delete values[k]; drawSplits(); }));
       amt.oninput = updateHint;
+      root.querySelector("#cur").onchange = (ev) => { cur = ev.target.value; amt.step = stepFor(cur); drawSplits(); };
       drawSplits();
       if (!existing) root.querySelector("#desc").focus();
 
@@ -378,6 +433,7 @@ function expenseDialog(existing = null) {
         const body = {
           description: root.querySelector("#desc").value,
           amount: amt.value,
+          currency: cur,
           paid_by: root.querySelector("#payer").value,
           participants,
           split_type: splitType,
@@ -399,18 +455,17 @@ function expenseDialog(existing = null) {
 }
 
 function drawBalances(root) {
-  const { group, members, suggested_payments } = groupState;
-  const cur = group.currency;
+  const { members, suggested_payments } = groupState;
   root.innerHTML = `
     <div class="card"><h2>Saldos</h2><ul class="list">${members.map((m) => `
       <li class="row"><span class="avatar">${esc(initials(m.display_name))}</span>
-        <span class="grow">${esc(memberName(m.id))}<br><span class="small muted">pagó ${fmt(m.total_paid, cur)} · su parte ${fmt(m.total_share, cur)}</span></span>
-        <span class="amount">${Math.abs(m.balance) < 0.005 ? `<span class="muted">al día</span>` : m.balance > 0 ? `<span class="pos">le deben<br><b>${fmt(m.balance, cur)}</b></span>` : `<span class="neg">debe<br><b>${fmt(-m.balance, cur)}</b></span>`}</span>
+        <span class="grow">${esc(memberName(m.id))}${m.balances.filter((b) => b.total_paid || b.total_share).map((b) => `<br><span class="small muted">pagó ${fmt(b.total_paid, b.currency)} · su parte ${fmt(b.total_share, b.currency)}</span>`).join("")}</span>
+        <span class="amount small">${balanceText(pendingBalances(m), m.id === groupState.me.id ? ["te deben", "debes"] : ["le deben", "debe"])}</span>
       </li>`).join("")}</ul></div>
     <div class="card"><h2>Pagos sugeridos</h2>
       ${suggested_payments.length ? `<ul class="list">${suggested_payments.map((t, i) => `
         <li class="row"><span class="grow"><b>${esc(memberName(t.from_member))}</b> → <b>${esc(memberName(t.to_member))}</b></span>
-          <span>${fmt(t.amount, cur)}</span><button class="secondary small" data-pay="${i}">Registrar</button></li>`).join("")}</ul>`
+          <span>${fmt(t.amount, t.currency)}</span><button class="secondary small" data-pay="${i}">Registrar</button></li>`).join("")}</ul>`
       : `<div class="empty">Todos están al día 🎉</div>`}
     </div>`;
   root.querySelectorAll("[data-pay]").forEach((b) => (b.onclick = () => settleDialog(suggested_payments[Number(b.dataset.pay)])));
@@ -425,8 +480,10 @@ function settleDialog(prefill = null) {
      <form id="f">
        <div class="row"><div class="grow"><label for="from">Quién paga</label><select id="from">${opts(mine?.from_member || myMember.id)}</select></div>
        <div class="grow"><label for="to">A quién</label><select id="to">${opts(mine?.to_member || members.find((m) => m.id !== myMember.id)?.id)}</select></div></div>
-       <div class="row"><div class="grow"><label for="amt">Monto (${esc(group.currency)})</label><input id="amt" type="number" step="any" min="0" required value="${mine?.amount ?? ""}"></div>
-       <div class="grow"><label for="date">Fecha</label><input id="date" type="date" value="${today()}"></div></div>
+       <div class="row"><div class="grow"><label for="amt">Monto</label><input id="amt" type="number" step="any" min="0" required value="${mine?.amount ?? ""}"></div>
+       <div class="grow"><label for="cur">Moneda</label><select id="cur">${currencyOptions(mine?.currency || group.currency)}</select></div></div>
+       <p class="small muted">El pago solo descuenta deudas en esa misma moneda.</p>
+       <label for="date">Fecha</label><input id="date" type="date" value="${today()}">
        <label for="notes">Notas (opcional)</label><input id="notes">
        <div class="modal-actions"><button type="button" class="secondary" data-close>Cancelar</button><button type="submit">Guardar pago</button></div>
      </form>`,
@@ -440,6 +497,7 @@ function settleDialog(prefill = null) {
               from_member: root.querySelector("#from").value,
               to_member: root.querySelector("#to").value,
               amount: root.querySelector("#amt").value,
+              currency: root.querySelector("#cur").value,
               settled_on: root.querySelector("#date").value || null,
               notes: root.querySelector("#notes").value || null,
             },

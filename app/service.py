@@ -68,6 +68,13 @@ def to_decimal(value: Any, field: str = "amount") -> Decimal:
     return result
 
 
+def clean_currency(currency: str) -> str:
+    currency = currency.strip().upper()
+    if not re.fullmatch(r"[A-Z]{3}", currency):
+        raise ServiceError("Currency must be a 3-letter ISO code, e.g. CLP")
+    return currency
+
+
 def money(value: Decimal, currency: str) -> Decimal:
     return value.quantize(currency_step(currency))
 
@@ -230,7 +237,12 @@ async def list_groups(user: User) -> list[dict[str, Any]]:
 
     async def with_balance(g: dict[str, Any]) -> dict[str, Any]:
         balances = await _balances(g["id"], g["currency"])
-        g["my_balance"] = as_number(balances["net"].get(g["my_member_id"], Decimal(0)))
+        # Only currencies with something pending; empty means settled up.
+        g["my_balances"] = [
+            {"currency": cur, "amount": as_number(b["net"][g["my_member_id"]])}
+            for cur, b in balances.items()
+            if b["net"].get(g["my_member_id"])
+        ]
         return g
 
     groups = await asyncio.gather(*(with_balance(g) for g in groups))
@@ -239,11 +251,9 @@ async def list_groups(user: User) -> list[dict[str, Any]]:
 
 async def create_group(user: User, name: str, currency: str = "CLP") -> dict[str, Any]:
     name = (name or "").strip()
-    currency = (currency or "CLP").strip().upper()
     if not name:
         raise ServiceError("Group name cannot be empty")
-    if len(currency) != 3 or not currency.isalpha():
-        raise ServiceError("Currency must be a 3-letter ISO code, e.g. CLP")
+    currency = clean_currency(currency or "CLP")
     group = (await db.insert("groups", {"name": name, "currency": currency, "created_by": user.id}))[0]
     await db.insert(
         "group_members",
@@ -304,36 +314,46 @@ async def remove_member(user: User, group_id: str, member_id: str) -> None:
     await db.delete("group_members", {"id": f"eq.{member_id}"})
 
 
-async def _balances(group_id: str, currency: str) -> dict[str, Any]:
+async def _balances(group_id: str, default_currency: str) -> dict[str, dict[str, dict[str, Decimal]]]:
+    """{currency: {"net" | "paid" | "owed": {member_id: amount}}}, the group's default currency first.
+
+    Currencies are never converted or added together: each one is settled on its own.
+    """
     expenses, settlements = await asyncio.gather(
         db.select(
             "expenses",
-            {"group_id": f"eq.{group_id}", "select": "amount,paid_by,expense_splits(member_id,amount)"},
+            {"group_id": f"eq.{group_id}", "select": "amount,currency,paid_by,expense_splits(member_id,amount)"},
         ),
-        db.select("settlements", {"group_id": f"eq.{group_id}", "select": "from_member,to_member,amount"}),
+        db.select("settlements", {"group_id": f"eq.{group_id}", "select": "from_member,to_member,amount,currency"}),
     )
-    net: dict[str, Decimal] = {}
-    paid: dict[str, Decimal] = {}
-    owed: dict[str, Decimal] = {}
+    used = {row["currency"] for row in (*expenses, *settlements)} - {default_currency}
+    balances: dict[str, dict[str, dict[str, Decimal]]] = {
+        cur: {"net": {}, "paid": {}, "owed": {}} for cur in (default_currency, *sorted(used))
+    }
+
+    def add(currency: str, kind: str, member_id: str, amount: Decimal) -> None:
+        totals = balances[currency][kind]
+        totals[member_id] = totals.get(member_id, Decimal(0)) + amount
+
     for e in expenses:
         amount = Decimal(str(e["amount"]))
-        net[e["paid_by"]] = net.get(e["paid_by"], Decimal(0)) + amount
-        paid[e["paid_by"]] = paid.get(e["paid_by"], Decimal(0)) + amount
+        add(e["currency"], "net", e["paid_by"], amount)
+        add(e["currency"], "paid", e["paid_by"], amount)
         for s in e.get("expense_splits") or []:
             share = Decimal(str(s["amount"]))
-            net[s["member_id"]] = net.get(s["member_id"], Decimal(0)) - share
-            owed[s["member_id"]] = owed.get(s["member_id"], Decimal(0)) + share
+            add(e["currency"], "net", s["member_id"], -share)
+            add(e["currency"], "owed", s["member_id"], share)
     for s in settlements:
         amount = Decimal(str(s["amount"]))
-        net[s["from_member"]] = net.get(s["from_member"], Decimal(0)) + amount
-        net[s["to_member"]] = net.get(s["to_member"], Decimal(0)) - amount
-    return {"net": net, "paid": paid, "owed": owed, "step": currency_step(currency)}
+        add(s["currency"], "net", s["from_member"], amount)
+        add(s["currency"], "net", s["to_member"], -amount)
+    return balances
 
 
 async def group_detail(user: User, group_id: str) -> dict[str, Any]:
     me = await _membership(user, group_id)
     group, members = await asyncio.gather(_group(group_id), _members(group_id))
-    b = await _balances(group_id, group["currency"])
+    balances = await _balances(group_id, group["currency"])
     zero = Decimal(0)
     return {
         "group": group,
@@ -341,14 +361,22 @@ async def group_detail(user: User, group_id: str) -> dict[str, Any]:
         "members": [
             m
             | {
-                "balance": as_number(b["net"].get(m["id"], zero)),
-                "total_paid": as_number(b["paid"].get(m["id"], zero)),
-                "total_share": as_number(b["owed"].get(m["id"], zero)),
+                "balances": [
+                    {
+                        "currency": cur,
+                        "balance": as_number(b["net"].get(m["id"], zero)),
+                        "total_paid": as_number(b["paid"].get(m["id"], zero)),
+                        "total_share": as_number(b["owed"].get(m["id"], zero)),
+                    }
+                    for cur, b in balances.items()
+                ]
             }
             for m in members
         ],
         "suggested_payments": [
-            t | {"amount": as_number(t["amount"])} for t in simplify_debts(b["net"], b["step"])
+            t | {"amount": as_number(t["amount"]), "currency": cur}
+            for cur, b in balances.items()
+            for t in simplify_debts(b["net"], currency_step(cur))
         ],
     }
 
@@ -377,6 +405,7 @@ async def save_expense(
     description: str,
     amount: Any,
     paid_by: str,
+    currency: str | None = None,
     participants: list[str] | None = None,
     split_type: str = "equal",
     split_values: dict[str, Any] | None = None,
@@ -392,7 +421,8 @@ async def save_expense(
     description = (description or "").strip()
     if not description:
         raise ServiceError("Description cannot be empty")
-    total = money(to_decimal(amount), group["currency"])
+    currency = clean_currency(currency or group["currency"])
+    total = money(to_decimal(amount), currency)
     if total <= 0:
         raise ServiceError("Amount must be greater than zero")
     if paid_by not in member_ids:
@@ -401,7 +431,7 @@ async def save_expense(
     unknown = [p for p in participants if p not in member_ids]
     if unknown:
         raise ServiceError("Some participants are not members of this group")
-    splits = compute_splits(total, group["currency"], split_type, participants, split_values)
+    splits = compute_splits(total, currency, split_type, participants, split_values)
 
     expense_id = await db.rpc(
         "save_expense",
@@ -410,6 +440,7 @@ async def save_expense(
             "p_group_id": group_id,
             "p_description": description,
             "p_amount": str(total),
+            "p_currency": currency,
             "p_paid_by": paid_by,
             "p_split_type": split_type,
             "p_category": (category or None),
@@ -433,6 +464,7 @@ async def _expense(expense_id: str) -> dict[str, Any]:
 
 async def update_expense(user: User, expense_id: str, **fields: Any) -> dict[str, Any]:
     expense = await _expense(expense_id)
+    fields["currency"] = fields.get("currency") or expense["currency"]
     return await save_expense(user, expense["group_id"], expense_id=expense_id, **fields)
 
 
@@ -461,6 +493,7 @@ async def create_settlement(
     amount: Any,
     settled_on: Any = None,
     notes: str | None = None,
+    currency: str | None = None,
 ) -> dict[str, Any]:
     await _membership(user, group_id)
     group, members = await asyncio.gather(_group(group_id), _members(group_id))
@@ -469,7 +502,8 @@ async def create_settlement(
         raise ServiceError("Both people must be members of this group")
     if from_member == to_member:
         raise ServiceError("A payment needs two different people")
-    total = money(to_decimal(amount), group["currency"])
+    currency = clean_currency(currency or group["currency"])
+    total = money(to_decimal(amount), currency)
     if total <= 0:
         raise ServiceError("Amount must be greater than zero")
     row = {
@@ -477,6 +511,7 @@ async def create_settlement(
         "from_member": from_member,
         "to_member": to_member,
         "amount": str(total),
+        "currency": currency,
         "notes": notes or None,
         "created_by": user.id,
     }
@@ -668,6 +703,68 @@ async def spending_summary(user: User, filters: dict[str, Any], group_by: str = 
     if group_by not in GROUP_BYS:
         raise ServiceError(f"group_by must be one of {', '.join(GROUP_BYS)}")
     return await db.rpc("dw_spending_summary", {"p_user_id": user.id, "p_filters": filters, "p_group_by": group_by})
+
+
+BILLING_DAY = 19  # spending periods run from the 19th to the 18th of the next month
+
+
+def billing_period(offset: int = 0, today: date | None = None) -> tuple[date, date]:
+    """Inclusive (from, to) dates of the 19-to-19 period `offset` periods away from the current one.
+
+    The 19th itself opens the new period, so consecutive periods never share a day.
+    """
+    t = today or today_local()
+    month = t.year * 12 + t.month - 1 + offset - (1 if t.day < BILLING_DAY else 0)
+
+    def opening(m: int) -> date:
+        return date(m // 12, m % 12 + 1, BILLING_DAY)
+
+    return opening(month), opening(month + 1) - timedelta(days=1)
+
+
+async def dashboard(user: User, offset: int = 0) -> dict[str, Any]:
+    """The user's spending in one 19-to-19 period, per currency, next to the period before it."""
+    if not -1200 <= offset <= 0:
+        raise ServiceError("offset must be 0 (current period) or negative")
+    start, end = billing_period(offset)
+    prev_start, prev_end = billing_period(offset - 1)
+    rows, previous = await asyncio.gather(
+        spending_summary(user, build_filters(date_from=start, date_to=end, involving_me=True), "category"),
+        spending_summary(user, build_filters(date_from=prev_start, date_to=prev_end, involving_me=True)),
+    )
+    currencies: dict[str, dict[str, Any]] = {}
+
+    def entry(currency: str) -> dict[str, Any]:
+        return currencies.setdefault(
+            currency,
+            {"expense_count": 0, "my_share": Decimal(0), "i_paid": Decimal(0), "previous": Decimal(0), "categories": []},
+        )
+
+    for r in rows:
+        c, share = entry(r["currency"]), Decimal(str(r["my_share"]))
+        c["expense_count"] += r["expense_count"]
+        c["my_share"] += share
+        c["i_paid"] += Decimal(str(r["i_paid"]))
+        if share > 0:
+            c["categories"].append({"category": r["bucket"], "my_share": as_number(share)})
+    for r in previous:
+        entry(r["currency"])["previous"] = Decimal(str(r["my_share"]))
+    return {
+        "offset": offset,
+        "date_from": start.isoformat(),
+        "date_to": end.isoformat(),
+        "currencies": [
+            {
+                "currency": cur,
+                "expense_count": c["expense_count"],
+                "my_share": as_number(c["my_share"]),
+                "i_paid": as_number(c["i_paid"]),
+                "previous_my_share": as_number(c["previous"]),
+                "categories": sorted(c["categories"], key=lambda x: -x["my_share"]),
+            }
+            for cur, c in sorted(currencies.items(), key=lambda item: (-item[1]["expense_count"], item[0]))
+        ],
+    }
 
 
 async def members_of_user_groups(user: User, group_ids: list[str] | None) -> list[dict[str, Any]]:

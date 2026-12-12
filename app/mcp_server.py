@@ -39,7 +39,8 @@ mcp = MCPServer(
     instructions=(
         "DivideWise is a shared-expenses app (like Splitwise). Use these tools to record expenses "
         "and payments in the user's groups. Groups and people can be referred to by name; matching "
-        "ignores case and accents. The user themself is 'me'. Amounts are in the group's currency. "
+        "ignores case and accents. The user themself is 'me'. Every expense and payment has its own "
+        "currency, by default the group's; balances are kept per currency and never converted. "
         "Before adding an expense, call list_groups if you are unsure which group it belongs to, and "
         "get_group to see member names. Confirm ambiguous splits with the user."
     ),
@@ -133,12 +134,16 @@ def _num(value: Any) -> float | int:
     return service.as_number(Decimal(str(value)))
 
 
+def _pending(balances: list[dict[str, Any]]) -> dict[str, Any]:
+    return {b["currency"]: b["balance"] for b in balances if b["balance"]}
+
+
 def _summarize_group(detail: dict[str, Any]) -> dict[str, Any]:
     names = {m["id"]: m["display_name"] for m in detail["members"]}
     return {
         "group_id": detail["group"]["id"],
         "name": detail["group"]["name"],
-        "currency": detail["group"]["currency"],
+        "default_currency": detail["group"]["currency"],
         "you_are": names[detail["me"]["id"]],
         "members": [
             {
@@ -146,13 +151,13 @@ def _summarize_group(detail: dict[str, Any]) -> dict[str, Any]:
                 "name": m["display_name"],
                 "email": m.get("email"),
                 "has_account": bool(m.get("user_id")),
-                "balance": m["balance"],
+                "balances": _pending(m["balances"]),
             }
             for m in detail["members"]
         ],
-        "balance_note": "Positive balance = is owed money; negative = owes money.",
+        "balance_note": "Per currency. Positive = is owed money; negative = owes money; empty = settled up.",
         "suggested_payments": [
-            {"from": names[t["from_member"]], "to": names[t["to_member"]], "amount": t["amount"]}
+            {"from": names[t["from_member"]], "to": names[t["to_member"]], "amount": t["amount"], "currency": t["currency"]}
             for t in detail["suggested_payments"]
         ],
     }
@@ -164,6 +169,7 @@ def _describe_expense(expense: dict[str, Any], names: dict[str, str]) -> dict[st
         "date": expense["expense_date"],
         "description": expense["description"],
         "amount": _num(expense["amount"]),
+        "currency": expense["currency"],
         "paid_by": names.get(expense["paid_by"], expense["paid_by"]),
         "category": expense.get("category"),
         "split_type": expense.get("split_type"),
@@ -177,13 +183,18 @@ def _describe_expense(expense: dict[str, Any], names: dict[str, str]) -> dict[st
 
 @tool
 async def list_groups(ctx: Context) -> dict[str, Any]:
-    """List the user's groups with their currency and the user's balance in each
-    (positive = others owe the user, negative = the user owes)."""
+    """List the user's groups with their default currency and the user's balance in each, per currency
+    (empty = settled up, positive = others owe the user, negative = the user owes)."""
     user = await _user(ctx)
     groups = await service.list_groups(user)
     return {
         "groups": [
-            {"group_id": g["id"], "name": g["name"], "currency": g["currency"], "my_balance": g["my_balance"]}
+            {
+                "group_id": g["id"],
+                "name": g["name"],
+                "default_currency": g["currency"],
+                "my_balances": {b["currency"]: b["amount"] for b in g["my_balances"]},
+            }
             for g in groups
         ]
     }
@@ -207,7 +218,8 @@ async def create_group(name: str, ctx: Context, currency: str = "CLP") -> dict[s
 
     Args:
         name: group name, e.g. "Viaje a Pucón".
-        currency: 3-letter ISO currency code (default CLP).
+        currency: default currency for the group's expenses, 3-letter ISO code (default CLP).
+            Individual expenses can use any other currency.
     """
     user = await _user(ctx)
     group = await service.create_group(user, name, currency)
@@ -236,6 +248,7 @@ async def add_expense(
     description: str,
     amount: float,
     ctx: Context,
+    currency: str | None = None,
     paid_by: str = "me",
     split_between: list[str] | None = None,
     split_type: str = "equal",
@@ -249,7 +262,8 @@ async def add_expense(
     Args:
         group: group name or id.
         description: what it was for, e.g. "Supermercado".
-        amount: total amount in the group's currency.
+        amount: total amount, in `currency`.
+        currency: 3-letter ISO code the expense was paid in. Default: the group's currency.
         paid_by: who paid: a member name, or "me" (default).
         split_between: member names sharing the cost. Default: every member of the group.
         split_type: "equal" (default), "exact" (amounts per person), "percent" (must add up to 100)
@@ -287,6 +301,7 @@ async def add_expense(
         g["id"],
         description=description,
         amount=amount,
+        currency=currency,
         paid_by=payer["id"],
         participants=participants,
         split_type=split_type,
@@ -297,7 +312,7 @@ async def add_expense(
         source="mcp",
     )
     names = {m["id"]: m["display_name"] for m in members}
-    return {"saved": True, "group": g["name"], "currency": g["currency"], **_describe_expense(expense, names)}
+    return {"saved": True, "group": g["name"], **_describe_expense(expense, names)}
 
 
 @tool
@@ -313,7 +328,7 @@ async def list_expenses(group: str, ctx: Context, limit: int = 20) -> dict[str, 
     detail = await service.group_detail(user, g["id"])
     names = {m["id"]: m["display_name"] for m in detail["members"]}
     expenses = await service.list_expenses(user, g["id"], limit=max(1, min(limit, 200)))
-    return {"group": g["name"], "currency": g["currency"], "expenses": [_describe_expense(e, names) for e in expenses]}
+    return {"group": g["name"], "expenses": [_describe_expense(e, names) for e in expenses]}
 
 
 @tool
@@ -322,6 +337,7 @@ async def update_expense(
     ctx: Context,
     description: str | None = None,
     amount: float | None = None,
+    currency: str | None = None,
     paid_by: str | None = None,
     split_between: list[str] | None = None,
     split_type: str | None = None,
@@ -374,6 +390,7 @@ async def update_expense(
         expense_id,
         description=description or current["description"],
         amount=amount if amount is not None else current["amount"],
+        currency=currency,
         paid_by=_find_member(members, paid_by, me_id)["id"] if paid_by else current["paid_by"],
         participants=participants,
         split_type=new_type,
@@ -391,7 +408,7 @@ async def delete_expense(expense_id: str, ctx: Context) -> dict[str, Any]:
     """Delete an expense by id (get ids from list_expenses)."""
     user = await _user(ctx)
     expense = await service.delete_expense(user, expense_id)
-    return {"deleted": True, "description": expense["description"], "amount": _num(expense["amount"])}
+    return {"deleted": True, "description": expense["description"], "amount": _num(expense["amount"]), "currency": expense["currency"]}
 
 
 @tool
@@ -401,6 +418,7 @@ async def record_payment(
     to_person: str,
     amount: float,
     ctx: Context,
+    currency: str | None = None,
     date: str | None = None,
     notes: str | None = None,
 ) -> dict[str, Any]:
@@ -410,7 +428,9 @@ async def record_payment(
         group: group name or id.
         from_person: who paid (name or "me").
         to_person: who received the money (name or "me").
-        amount: amount paid.
+        amount: amount paid, in `currency`.
+        currency: 3-letter ISO code. Default: the group's currency. It only settles debt in that
+            same currency, so use the one shown in get_group's suggested_payments.
         date: YYYY-MM-DD, default today.
         notes: optional.
     """
@@ -420,14 +440,14 @@ async def record_payment(
     members, me_id = detail["members"], detail["me"]["id"]
     payer = _find_member(members, from_person, me_id)
     receiver = _find_member(members, to_person, me_id)
-    row = await service.create_settlement(user, g["id"], payer["id"], receiver["id"], amount, date, notes)
+    row = await service.create_settlement(user, g["id"], payer["id"], receiver["id"], amount, date, notes, currency)
     return {
         "saved": True,
         "payment_id": row["id"],
         "from": payer["display_name"],
         "to": receiver["display_name"],
         "amount": _num(row["amount"]),
-        "currency": g["currency"],
+        "currency": row["currency"],
     }
 
 
@@ -493,7 +513,7 @@ FILTER_DOC = """
             servicios, otros.
         paid_by: member names or "me" (who paid).
         participants: member names or "me" (who shares the cost).
-        min_amount / max_amount: total expense amount.
+        min_amount / max_amount: total expense amount, in each expense's own currency.
         involving_me: only expenses the user paid or has a share in."""
 
 

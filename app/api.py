@@ -39,6 +39,7 @@ class MemberIn(BaseModel):
 class ExpenseIn(BaseModel):
     description: str
     amount: float | str
+    currency: str | None = None  # default: the group's, or unchanged when editing
     paid_by: str
     participants: list[str] | None = None
     split_type: str = "equal"
@@ -52,6 +53,7 @@ class SettlementIn(BaseModel):
     from_member: str
     to_member: str
     amount: float | str
+    currency: str | None = None
     settled_on: str | None = None
     notes: str | None = None
 
@@ -71,6 +73,11 @@ async def patch_me(body: ProfileIn, user: User = Depends(current_user)):
     profile = await service.update_profile(user, body.display_name)
     auth.forget_user(user.id)
     return profile
+
+
+@router.get("/dashboard")
+async def dashboard(offset: int = 0, user: User = Depends(current_user)):
+    return await service.dashboard(user, offset)
 
 
 @router.get("/groups")
