@@ -95,10 +95,15 @@ async function api(path, { method = "GET", body } = {}) {
   const res = await fetch(`/api${path}`, {
     method,
     credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
+    // With X-Requested-With, IAP answers 401 when the session expired instead of redirecting to Google.
+    headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
     body: body ? JSON.stringify(body) : undefined,
   });
-  if (res.status === 401) throw new Error("No pudimos identificarte. Recarga la página para volver a iniciar sesión con Google.");
+  if (res.status === 401) {
+    // A button, because the home screen app has no reload. Not automatic: it would lose a half-filled form.
+    document.getElementById("expired").hidden = false;
+    throw new Error("Tu sesión venció. Vuelve a entrar con Google.");
+  }
   if (!res.ok) {
     let detail = res.statusText;
     try {
@@ -671,5 +676,6 @@ async function route() {
   }
 }
 
+document.getElementById("sign-in").onclick = () => location.reload();
 window.addEventListener("hashchange", route);
 route();
