@@ -31,8 +31,19 @@ jobs:
       - name: Test
         working-directory: ios
         run: |
+          # Some runners start before their simulators are registered: wait, then create one if needed.
+          find_simulator() {
+            xcrun simctl list devices available | grep -E '^ +iPhone 17 \(' | grep -oE '[0-9A-F-]{36}' | head -1 || true
+          }
+          for _ in $(seq 12); do
+            SIMULATOR=$(find_simulator)
+            [ -n "$SIMULATOR" ] && break
+            sleep 10
+          done
+          [ -n "$SIMULATOR" ] || SIMULATOR=$(xcrun simctl create "iPhone 17" "iPhone 17")
+          xcrun simctl bootstatus "$SIMULATOR" -b
           xcodebuild test -project DivideWise.xcodeproj -scheme DivideWise \
-            -destination "platform=iOS Simulator,name=iPhone 17" CODE_SIGNING_ALLOWED=NO
+            -destination "platform=iOS Simulator,id=$SIMULATOR" CODE_SIGNING_ALLOWED=NO
       - name: Build the unsigned .ipa
         working-directory: ios
         run: |
