@@ -60,7 +60,19 @@ async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
 
 
-web.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+class RevalidatedStaticFiles(StaticFiles):
+    """Make browsers check for a new version on every load (a cheap 304 when unchanged).
+
+    Without Cache-Control they may keep running an old app.js against a newer API after a deploy.
+    """
+
+    def file_response(self, *args, **kwargs) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+web.mount("/static", RevalidatedStaticFiles(directory=STATIC_DIR), name="static")
 
 
 async def app(scope, receive, send):
